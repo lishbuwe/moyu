@@ -111,13 +111,23 @@ async function renderChat(root, id) {
   const scroller = el('div', { class: 'scroll' }, feed);
   const ta = el('textarea', { rows: 1, placeholder: '自由输入…' });
   const sendBtn = el('button', { class: 'send', onclick: () => (ctrl ? ctrl.abort() : onSend()) }, '发送');
-  const chipChanges = el('button', { class: 'chip', onclick: () => makeChanges() }, '✍️ 整理成修改');
+  const chipChanges = el('button', { class: 'chip', onclick: () => { if (!jobs && !ctrl) onSendJob(makeChanges); } }, '✍️ 整理成修改');
   const chipNew = el('button', { class: 'chip', onclick: () => { if (!jobs && !ctrl) onSendJob(makeNewStory); } }, '＋ 生成新故事');
   const chipCh = el('button', { class: 'chip', onclick: () => chooseChapters() });
   const composer = el('div', { class: 'composer' },
     pendingFiles,
     el('div', { class: 'bar' }, attachBtn, chipChanges, d.storyId ? chipCh : null, chipNew),
     el('div', { class: 'inrow' }, ta, sendBtn));
+  const draftBar = el('div', { class: 'bar' });
+  // 待确认草稿入口：整理成修改 / 生成新故事的结果先存进讨论，切走或关窗都不丢，回来点开确认
+  function drawPendingDrafts() {
+    draftBar.replaceChildren();
+    if (d.pendingChanges?.changes?.length)
+      draftBar.append(el('button', { class: 'chip', onclick: () => openPendingChanges() }, `📝 ${d.pendingChanges.changes.length} 条修改待确认`));
+    if (d.pendingNewStory)
+      draftBar.append(el('button', { class: 'chip', onclick: () => openPendingNewStory() }, '📖 新故事草稿待确认'));
+    draftBar.style.display = draftBar.childElementCount ? '' : 'none';
+  }
   autoGrow(ta);
   drawPending();
   ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); onSend(); } });
@@ -127,7 +137,7 @@ async function renderChat(root, id) {
       el('button', { class: 'icon-btn', 'aria-label': '返回', onclick: () => go('discuss') }, '‹'),
       titleEl, chip,
       el('button', { class: 'icon-btn', 'aria-label': '更多', onclick: () => moreMenu() }, '⋯')),
-    scroller, composer));
+    scroller, draftBar, composer));
 
   async function header() {
     let chars = 0;
@@ -248,44 +258,66 @@ async function renderChat(root, id) {
   async function makeChanges() {
     if (ctrl) { toast('等这条回复写完再整理'); return; }
     if (!d.messages.some((m) => m.role === 'assistant' && m.content?.trim())) { toast('先聊几句再整理'); return; }
-    const s = sheet({ host: root, title: '整理成修改' });
-    const status = el('div', { class: 'hint', text: '正在整理…（只调用一次，量不大）' });
+    let sheetOpen = true;
+    let cancelled = false;
+    const s = sheet({ host: root, title: '整理成修改', onClose: () => { sheetOpen = false; } });
+    const status = el('div', { class: 'hint', text: '正在整理…（只调用一次，量不大）。关掉这个窗口不会停，整理完会存成待确认草稿。' });
     s.body.append(status);
-    s.foot.append(el('button', { class: 'btn ghost', onclick: () => { ctrl?.abort(); s.close(); } }, '取消'));
-    let changes;
-    let state;
+    s.foot.append(el('button', { class: 'btn ghost', onclick: () => { cancelled = true; ctrl?.abort(); s.close(); } }, '取消'));
     try {
       const { system } = await buildDiscussContext(d);
       const msgs = chatMessages(d);
       msgs.push({ role: 'user', content: changesPrompt(d) });
       if (msgs.length > 1 && msgs[msgs.length - 2].role === 'user') msgs.splice(msgs.length - 1, 0, { role: 'assistant', content: '（继续）' });
       const r = await callModel(system, msgs, 4000);
+      if (cancelled) return;   // 取消按下的瞬间回复刚好到齐：以取消为准，不留草稿
       recordUsage({ kind: '整理修改', storyId: d.storyId, model: conn.model, usage: r.usage, cost: r.cost });
-      changes = parseChanges(r.text, !!d.storyId);
-      state = d.storyId ? await loadStoryState(d.storyId) : null;
-      status.textContent = changes.length ? `${changes.length} 条修改，默认全选。不要的取消勾选，文字可以直接改。${r.cost ? '（这次整理 ' + fmtMoney(r.cost) + '）' : ''}` : '讨论里没有找到可以写回的结论。';
+      const changes = parseChanges(r.text, !!d.storyId);
+      if (!changes.length) {
+        if (sheetOpen) status.textContent = '讨论里没有找到可以写回的结论。';
+        else toast('整理完了：讨论里没有可以写回的结论', 4000);
+        return;
+      }
+      // 先落盘成待确认草稿，再展示：中途切走、关窗、页面被回收都不丢；仍须律律确认才写回
+      d.pendingChanges = { at: Date.now(), cost: r.cost || 0, changes };
+      await saveDiscussion(d);
+      drawPendingDrafts();
+      if (sheetOpen) { s.close(); void openPendingChanges(); }
+      else toast(`整理完成：${changes.length} 条修改待确认`, 4000);
     } catch (e) {
       if (e instanceof ApiError && e.kind === 'aborted') return;
-      status.textContent = '整理失败：' + (e?.message || e);
-      return;
+      if (sheetOpen) status.textContent = '整理失败：' + (e?.message || e);
+      else toast('整理失败：' + (e?.message || e), 4000);
     }
-    if (!changes.length) return;
+  }
+
+  // 待确认草稿的确认界面：勾选、改字、改去向都会存回草稿，关窗不丢；点“写回”才落字
+  async function openPendingChanges() {
+    const pending = d.pendingChanges;
+    if (!pending?.changes?.length) return;
+    const changes = pending.changes;
+    const state = d.storyId ? await loadStoryState(d.storyId) : null;
+    if (d.pendingChanges !== pending) return;   // 等待期间草稿被处理掉了
+    const s = sheet({ host: root, title: '待确认的修改' });
+    const status = el('div', { class: 'hint', text: `${changes.length} 条修改，默认全选。不要的取消勾选，文字可以直接改。${pending.cost ? '（这次整理 ' + fmtMoney(pending.cost) + '）' : ''}` });
     const list = el('div');
     const applyBtn = el('button', { class: 'btn primary' });
     const count = () => { const n = changes.filter((c) => c.on).length; applyBtn.textContent = n ? `写回 ${n} 条` : '写回'; applyBtn.disabled = !n; };
+    const persist = () => { saveDiscussion(d).catch(() => {}); };
     for (const c of changes) {
       const lbl = el('span', { class: 'chg-lbl', text: describeChange(c, state) });
       const cb = el('input', { type: 'checkbox' });
-      cb.checked = true;
-      cb.addEventListener('change', () => { c.on = cb.checked; item.classList.toggle('off', !c.on); count(); });
+      cb.checked = c.on !== false;
+      cb.addEventListener('change', () => { c.on = cb.checked; item.classList.toggle('off', !c.on); count(); persist(); });
       const txt = el('textarea', { class: 'chg-text' });
       txt.value = c.text;
       txt.addEventListener('input', () => { c.text = txt.value; });
+      txt.addEventListener('change', persist);
       let dest = null;
       if (c.target === 'rules' && d.storyId) {
         const b1 = el('button', { class: 'seg' }, '本故事规则');
         const b2 = el('button', { class: 'seg' }, '全局');
-        const set = (v) => { c.dest = v; b1.classList.toggle('on', v === 'story'); b2.classList.toggle('on', v === 'global'); lbl.textContent = describeChange(c, state); };
+        const set = (v) => { c.dest = v; b1.classList.toggle('on', v === 'story'); b2.classList.toggle('on', v === 'global'); lbl.textContent = describeChange(c, state); persist(); };
         b1.onclick = () => set('story');
         b2.onclick = () => set('global');
         set(c.dest || 'story');
@@ -297,11 +329,12 @@ async function renderChat(root, id) {
         c.target === 'world' && c.op === 'replace' && c.old ? el('div', { class: 'chg-old', text: '原文：' + c.old }) : null,
         txt,
         c.why ? el('div', { class: 'hint', text: c.why }) : null);
+      item.classList.toggle('off', c.on === false);
       list.append(item);
       setTimeout(() => autoGrow(txt, 0.3), 0);
     }
-    s.body.append(list);
-    s.foot.replaceChildren(el('button', { class: 'btn ghost', onclick: () => s.close() }, '取消'), applyBtn);
+    s.body.append(status, list);
+    s.foot.replaceChildren(el('button', { class: 'btn ghost', onclick: () => s.close() }, '先不写回'), applyBtn);
     count();
     applyBtn.onclick = async () => {
       applyBtn.disabled = true;
@@ -309,7 +342,9 @@ async function renderChat(root, id) {
         const { done, newStory } = await applyChanges(d, changes);
         const u = await getUndo();
         if (done.length) d.messages.push({ role: 'note', content: '已写回：\n' + done.map((x) => '· ' + x).join('\n'), undo: u?.at });
+        d.pendingChanges = null;
         await saveDiscussion(d);
+        drawPendingDrafts();
         s.close();
         draw();
         header();
@@ -320,6 +355,18 @@ async function renderChat(root, id) {
         }
       } catch (e) { toast('写回失败：' + (e?.message || e), 4000); applyBtn.disabled = false; }
     };
+  }
+
+  async function openPendingNewStory() {
+    const prefill = d.pendingNewStory;
+    if (!prefill) return;
+    const st = await openStoryEditor(null, prefill, root);
+    if (st) {
+      d.pendingNewStory = null;
+      await saveDiscussion(d);
+      drawPendingDrafts();
+      go('play/' + encodeURIComponent(st.id));
+    }
   }
 
   async function makeNewStory() {
@@ -334,8 +381,12 @@ async function renderChat(root, id) {
       const r = await callModel(system, msgs, 6000);
       recordUsage({ kind: '生成新故事', storyId: d.storyId, model: conn.model, usage: r.usage, cost: r.cost });
       const prefill = parseNewStory(r.text);
-      const st = await openStoryEditor(null, prefill, root);
-      if (st) go('play/' + encodeURIComponent(st.id));
+      // 先存成待确认草稿：在前台就直接打开编辑器；切走了就留着，回来点草稿入口再开
+      d.pendingNewStory = prefill;
+      await saveDiscussion(d);
+      drawPendingDrafts();
+      if (!destroyed && document.visibilityState === 'visible') await openPendingNewStory();
+      else toast('新故事草稿已生成，回到讨论页点开确认', 4000);
     } catch (e) {
       if (!(e instanceof ApiError && e.kind === 'aborted') && e?.message !== 'no conn') toast('生成失败：' + (e?.message || e), 4000);
     }
@@ -393,6 +444,7 @@ async function renderChat(root, id) {
   for (const m of d.messages) if (m.streaming) { delete m.streaming; m.error = m.error || '生成被中断了'; }
   header();
   draw();
+  drawPendingDrafts();
   const destroy = () => { destroyed = true; ctrl?.abort(); };
   destroy.busy = () => jobs > 0;
   destroy.onIdle = (fn) => { idleCbs.add(fn); return () => idleCbs.delete(fn); };

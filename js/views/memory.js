@@ -5,8 +5,8 @@ import { el, toast, sheet } from '../util.js';
 import { resolveConnection, getConnections, getPrefs, connLabel, go, setCurrentStory, watchStory, PLAY_KEYS } from '../state.js';
 import { latestCheckpoint } from '../prompt.js';
 import { pendingChapters, runArchivist, archivePause, archiveRecovery, archivingNow } from '../memory.js';
-import { activeEdition, editionMemory } from '../consolidation.js';
-import { openEdition } from './memory-edition.js';
+import { activeEdition, editionMemory, consolidationBatches } from '../consolidation.js';
+import { openEdition, editionRunning, editionRunInfo, onEditionRunChange } from './memory-edition.js';
 import { fmtMoney } from '../cost.js';
 import { migrateCheckpoints, projectColumns, syncStructured } from '../structured-memory.js';
 
@@ -45,6 +45,8 @@ export async function render(root, { id }) {
   let running = null;
   let destroyed = false;
   let statusEl = null;
+  let editionLineEl = null;
+  let editionCtx = null;   // 最近一次 draw 的 { cp, path }，给整合状态行用
   let showOriginal = false;
 
   const sub = el('div', { class: 'sub' });
@@ -78,6 +80,9 @@ export async function render(root, { id }) {
     connSel.value = story.memConnId || '';
     const status = el('div', { class: 'hint' });
     statusEl = status;
+    const editionLine = el('div', { class: 'hint' });
+    editionLineEl = editionLine; editionCtx = { cp, path };
+    void refreshEditionLine();
     const ext = !running && archivingNow(story.id);
     const runBtn = el('button', { class: 'btn small primary', onclick: () => run() }, pending.length ? `现在整理（${pending.length} 章）` : '已是最新');
     runBtn.disabled = !pending.length || !!running || !!ext;
@@ -104,7 +109,7 @@ export async function render(root, { id }) {
       el('div', { class: 'row' }, runBtn, stop ? el('button', { class: 'btn small', onclick: () => stop.abort() }, '停止整理') : null,
         cp && !stop ? el('button', { class:'btn small', onclick:async () => {
           try { await openEdition(story,path,cp,await archiveConn(story),async () => { showOriginal = false; await reload(); }, {host:root}); } catch (e) { toast(e.message); }
-        } }, '整合已有记忆') : null), status),
+        } }, '整合已有记忆') : null), status, editionLine),
       el('details', {class:'card'}, el('summary',{text:'整理设置与更多操作'}),
         el('div',{class:'switch-row'}, el('label',{text:'自动整理间隔（章，0 为关闭）'}),every),
         el('div',{class:'field'}, el('label',{text:'整理用的连接'}),connSel),
@@ -245,10 +250,26 @@ export async function render(root, { id }) {
   // 别处在整理：每秒看一眼，结束了就从数据库重新读一遍
   let sawExt = false;
   const timer = setInterval(async () => {
+    fireIdle();
     const ext = !running && archivingNow(story.id);
     if (ext) { if (!sawExt) draw(); sawExt = true; if (statusEl) statusEl.textContent = ext.text; }
     else if (sawExt) { sawExt = false; await reload(); }
   }, 1000);
+  // 整合状态行：进行中显示第几批；草稿做完没应用时提示待应用
+  async function refreshEditionLine() {
+    const line = editionLineEl, ctx = editionCtx;
+    if (!line || !ctx?.cp) return;
+    const info = editionRunInfo(story.id);
+    if (info) { line.textContent = `整合进行中：第 ${info.done}/${info.total} 批（关掉窗口或切走都不会停，点「整合已有记忆」看进度）。`; return; }
+    line.textContent = '';
+    try {
+      const draft = await db.kvGet('memoryDraft.' + story.id + '.' + ctx.cp.node.id, null);
+      if (destroyed || editionLineEl !== line) return;
+      if (draft && draft.done >= consolidationBatches(ctx.cp.mem).length && draft.groups?.length && !activeEdition(ctx.path))
+        line.textContent = '整合草稿已完成，待应用（点「整合已有记忆」查看）。';
+    } catch {}
+  }
+
   async function reload() {
     const fresh = await db.byStory(id).catch(() => null);
     if (!fresh || destroyed) return;
@@ -281,7 +302,14 @@ export async function render(root, { id }) {
   }).catch(e => { if (!destroyed) toast(e.message); });
   draw();
   // 离开这页不打断整理：它会在后台写完，游玩页会收到通知
-  return () => { destroyed = true; document.removeEventListener('visibilitychange',recover); clearInterval(timer); window.removeEventListener('moyu:checkpoint', onCheckpoint); window.removeEventListener('moyu:cards', onCards); unwatch(); };
+  const idleCbs = new Set();
+  const isBusy = () => !!running || !!archivingNow(story.id) || editionRunning(story.id) > 0;
+  const fireIdle = () => { if (!isBusy()) idleCbs.forEach((f) => { try { f(); } catch {} }); };
+  const offRunChange = onEditionRunChange(() => { void refreshEditionLine(); fireIdle(); });
+  const destroy = () => { destroyed = true; document.removeEventListener('visibilitychange',recover); clearInterval(timer); window.removeEventListener('moyu:checkpoint', onCheckpoint); window.removeEventListener('moyu:cards', onCards); unwatch(); offRunChange(); };
+  destroy.busy = isBusy;
+  destroy.onIdle = (fn) => { idleCbs.add(fn); return () => idleCbs.delete(fn); };
+  return destroy;
 }
 
 export { pathTo as memPathTo, latestCheckpoint };
