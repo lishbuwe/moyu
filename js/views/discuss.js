@@ -171,15 +171,17 @@ async function renderChat(root, id) {
       meta ? el('div', { class: 'disc-meta', text: meta }) : null);
   }
 
-  function draw(stick = true) {
+  function draw(stick = true, force = false) {
     if (!d.messages.length) {
       feed.replaceChildren(el('div', { class: 'empty' },
         d.storyId ? `会带上「${storyTitle}」的设定、角色卡和前情档案。` : '会带上全局备忘、默认规则和规则模块库。',
         el('br'), '聊完点下面的“整理成修改”，确认后写回。'));
       return;
     }
+    // 贴底只在用户本来就在底部附近时发生；打开/切回页面用 force 直接落到最后一条
+    const near = scroller.clientHeight === 0 || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
     feed.replaceChildren(...d.messages.map(bubble));
-    if (stick) scroller.scrollTop = scroller.scrollHeight;
+    if (stick && (force || near)) requestAnimationFrame(() => { scroller.scrollTop = scroller.scrollHeight; });
   }
 
   async function callModel(system, messages, maxTokens, onText) {
@@ -475,11 +477,11 @@ async function renderChat(root, id) {
   // 上次生成中途离开的：标记一下
   for (const m of d.messages) if (m.streaming) { delete m.streaming; m.error = m.error || '生成被中断了'; }
   header();
-  draw();
+  draw(true, true);
   drawPendingDrafts();
   const destroy = () => { destroyed = true; ctrl?.abort(); };
   destroy.busy = () => jobs > 0;
   destroy.onIdle = (fn) => { idleCbs.add(fn); return () => idleCbs.delete(fn); };
-  destroy.show = () => { header(); draw(false); };
+  destroy.show = () => { header(); draw(true, true); };
   return destroy;
 }
