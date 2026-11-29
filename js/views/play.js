@@ -58,6 +58,8 @@ export async function render(root, { id }) {
   story.manualOn = story.manualOn || {};
   const manualMods = () => [...st.modules, ...(story.localModules || [])].filter((m) => m.mode === 'manual' && story.modules?.[m.id]);
   const prefs = getPrefs();
+  let feedPainted = false;   // 正文列表画过一次之后，跟随关时重画要保住用户的滚动位置
+  const followStream = () => getPrefs().followStream === true;   // 设置里的“生成时自动跟随到底部”，默认关
 
   // ───── 树结构工具 ─────
   const pathTo = (nodeId) => {
@@ -400,7 +402,9 @@ export async function render(root, { id }) {
   }
 
   function renderFeed({ keepScroll = false, focusId = null } = {}) {
-    const stick = !focusId && (!keepScroll || nearBottom());
+    const follow = followStream();
+    const stick = !focusId && (follow ? (!keepScroll || nearBottom()) : !feedPainted);
+    const prevTop = scroller.scrollTop;
     const path = headPath();
     feed.replaceChildren();
     if (!path.length) {
@@ -440,6 +444,8 @@ export async function render(root, { id }) {
         scroller.scrollTop += target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientTop;
       });
     } else if (stick) requestAnimationFrame(toBottom);
+    else if (!follow && feedPainted) requestAnimationFrame(() => { scroller.scrollTop = prevTop; });
+    feedPainted = true;
   }
 
   function updateLive(n) {
@@ -448,7 +454,7 @@ export async function render(root, { id }) {
       st.pendingFrame = 0;
       const old = feed.querySelector(`[data-id="${CSS.escape(n.id)}"]`);
       if (!old) return;
-      const stick = nearBottom();
+      const stick = followStream() && nearBottom();
       const chapter = chapterCount(headPath().filter((x) => x.id !== n.id)) + 1;
       old.replaceWith(renderAssistant(n, { isLast: true, chapter }));
       if (stick) toBottom();
@@ -562,7 +568,8 @@ export async function render(root, { id }) {
 
     const ctrl = new AbortController();
     st.streaming = { id: a.id, ctrl };
-    renderFeed();
+    // 跟随关（默认）：把刚发的这条滚到顶部，生成过程不再动滚动位置，从新章节开头往下读；接回后台任务时不跳
+    renderFeed(followStream() || resumeJob ? {} : { focusId: userNode.id });
 
     let lastSave = 0;
     let usageRaw = null;

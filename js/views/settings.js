@@ -230,6 +230,7 @@ export async function render(root, { section }) {
       el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '台词柔和配色'), sw(p.dialogueTint !== false, (v) => { setPrefs({ dialogueTint: v }); refreshColors(); })),
       colors.box,
       el('div', {class:'switch-row'}, el('div',{class:'lbl'},'显示模型返回的思考内容',el('small',{text:'正文和番外生成完成后可展开查看。'})), sw(!!p.showThought, v=>setPrefs({showThought:v}))),
+      el('div', {class:'switch-row'}, el('div',{class:'lbl'},'生成时自动跟随到底部',el('small',{text:'默认关：发送后停在你刚发的那条，生成时不自动往下滚，自己往下读。打开后恢复边生成边跟随。'})), sw(!!p.followStream, v=>setPrefs({followStream:v}))),
       el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '按网名固定弹幕颜色'), sw(!!p.danmuNameColors, (v) => setPrefs({danmuNameColors:v}))),
       el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '弹幕默认展开'), sw(p.danmuOpen, (v) => setPrefs({ danmuOpen: v })))
     ));

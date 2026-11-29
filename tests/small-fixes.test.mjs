@@ -6,6 +6,7 @@ import { indexedDB, IDBKeyRange } from 'fake-indexeddb';
 
 const dom = new JSDOM('<!doctype html><html><head></head><body></body></html>', { url: 'https://qa.example/moyu/' });
 for (const key of ['window','document','Node','Event','CustomEvent','localStorage','location','FileReader']) globalThis[key] = dom.window[key];
+globalThis.CSS = { escape: (id) => id };
 globalThis.indexedDB = indexedDB; globalThis.IDBKeyRange = IDBKeyRange;
 globalThis.getComputedStyle = dom.window.getComputedStyle.bind(dom.window);
 globalThis.requestAnimationFrame = fn => setTimeout(fn, 0); globalThis.cancelAnimationFrame = clearTimeout;
@@ -15,6 +16,9 @@ const style = document.createElement('style'); style.textContent = await readFil
 const { db } = await import('../js/db.js');
 const { newDiscussion, saveDiscussion } = await import('../js/discuss.js');
 const discussion = await import('../js/views/discuss.js');
+const play = await import('../js/views/play.js');
+const settings = await import('../js/views/settings.js');
+const { getPrefs, setPrefs } = await import('../js/state.js');
 let requests = [], responses = [], root;
 const wait = async fn => { for (let i=0;i<300;i++) { if(await fn()) return; await new Promise(r=>setTimeout(r,10)); } throw new Error('等待状态超时'); };
 const button = (text, container = document) => [...container.querySelectorAll('button')].find(b=>b.textContent===text);
@@ -31,6 +35,7 @@ beforeEach(async () => {
   Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'});
   localStorage.clear(); document.body.innerHTML='<div id="fixture"></div><div id="toast"></div>'; root=document.querySelector('#fixture');
   requests=[]; responses=[];
+  await setPrefs({ followStream: false });
   for(const store of ['stories','nodes','extras','connections']) for(const item of await db.all(store)) await db.del(store,item.id);
   await db.put('connections',{id:'qa-conn',format:'openai',name:'测试连接',baseUrl:'https://model.qa.example/v1',apiKey:'virtual-key',model:'test',stream:false,maxTokens:2048});
   await db.kvSet('relay',{on:false});
@@ -60,5 +65,42 @@ test('讨论页切回时落到最后一条；用户翻上去后新回复不把�
     await wait(() => !dispose.busy());
     await tick();
     assert.equal(scroller.scrollTop, 0);
+  } finally { dispose(); }
+});
+
+test('正文生成默认不跟随滚动；设置里打开“生成时自动跟随到底部”后恢复跟随', async () => {
+  const { story } = await seedStory();
+  const dispose = await play.render(root, { id: story.id });
+  try {
+    await tick(50);   // 等进页面时那次“落到最新章”的滚动先落完
+    const scroller = root.querySelector('.play-scroll');
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 100 });
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1000 });
+    const ta = root.querySelector('textarea');
+    // 默认关：发送后停在原地，不被拽到底部
+    scroller.scrollTop = 500;
+    responses.push('# 新章\n\n新的正文内容。');
+    ta.value = '继续走';
+    button('发送').click();
+    await wait(() => requests.length === 1 && !dispose.busy());
+    await tick();
+    assert.equal(scroller.scrollTop, 500);
+    // 打开开关：恢复边生成边跟随
+    await setPrefs({ followStream: true });
+    scroller.scrollTop = 500;
+    responses.push('# 又一章\n\n更多正文内容。');
+    ta.value = '再继续';
+    button('发送').click();
+    await wait(() => requests.length === 2 && !dispose.busy());
+    await tick();
+    assert.equal(scroller.scrollTop, 1000);
+  } finally { dispose(); }
+});
+
+test('设置页阅读区有“生成时自动跟随到底部”开关，默认关', async () => {
+  const dispose = await settings.render(root, { section: '' });
+  try {
+    assert.ok(root.textContent.includes('生成时自动跟随到底部'));
+    assert.ok(!getPrefs().followStream);
   } finally { dispose(); }
 });
