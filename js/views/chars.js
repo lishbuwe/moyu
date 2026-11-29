@@ -239,7 +239,8 @@ export async function render(root, { id }) {
 
   function editProtagonist(incoming = null) {
     const p = { ...story.protagonist, ...incoming };
-    const s = sheet({ host: root, title: incoming ? '预览导入 · 主角' : '主角（你）' });
+    let editorOpen = true;
+    const s = sheet({ host: root, title: incoming ? '预览导入 · 主角' : '主角（你）', onClose: () => { editorOpen = false; } });
     const name = el('input', { type: 'text', placeholder: '填写主角名字' }); name.value = p.name || '';
     const gender = el('select');
     for (const g of ['', '女', '男', '其他']) gender.append(el('option', { value: g }, g || '不指定'));
@@ -266,8 +267,21 @@ export async function render(root, { id }) {
       el('div', { class: 'field' }, el('label', { text: '其他' }), note),
       el('div', { class: 'field' }, el('label', { text: '公开资料（可选）' }), profile), ...fields.map(f=>f.row));
 
+    // 把一份 AI 整理结果填进表单（名字空着才填、其他追加、性别只给建议）
+    function applyFill(fill) {
+      if (fill.name && !name.value.trim()) name.value = fill.name;
+      if (fill.note) note.value = note.value.trim() ? note.value.trim() + '\n' + fill.note : fill.note;
+      genderHint.textContent = (/^(女|男)$/.test(fill.gender) ? `AI 觉得是「${fill.gender}」${fill.genderWhy ? '，依据：' + String(fill.genderWhy).slice(0, 60) : ''}。对的话在上面选一下。` : 'AI 从原文看不出性别，请自己选。') + ' 正文、番外、整理前情、讨论每次都会带上这张卡。';
+    }
+    // 切走时存下的草稿：打开编辑器就填进来，保存后才清掉
+    if (!incoming && story.pendingProtagonistFill) {
+      applyFill(story.pendingProtagonistFill);
+      aiStatus.textContent = '这是切走时存下的草稿，看一下、改一改再保存。';
+    }
+
     // AI 写草稿：名字、其他直接填进框里（你可以改）；性别只给建议，由你自己选
     async function aiFill() {
+      if (aiRuns.has('fill')) { aiStatus.textContent = '上一份还在整理，跑完会存成草稿。'; return; }
       const conn = await resolveConnection(story);
       if (!conn) { toast('先在设置里添加连接'); return; }
       const chs = chaptersOf(pathTo(nodes, story.headId));
@@ -280,6 +294,7 @@ export async function render(root, { id }) {
         picked.unshift(block); used += block.length;
       }
       if (!story.world?.trim() && !picked.length) { toast('先写世界设定，或者玩几章'); return; }
+      aiRuns.add('fill');
       aiBtn.disabled = true;
       aiStatus.textContent = `正在用「${connLabel(conn)}」整理…`;
       const prompt = '下面是一个文字互动小说的设定' + (picked.length ? '和最近的剧情' : '') + '。玩家扮演主角（正文里的“你”）。请只根据原文整理主角的资料，不要编造。' +
@@ -291,14 +306,20 @@ export async function render(root, { id }) {
         recordUsage({ kind: '整理主角卡', storyId: story.id, model: conn.model, usage: u, cost: computeCost(u, conn) });
         const t = r.text.replace(/```(?:json)?/g, '');
         const j = JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1));
-        if (j.name && !name.value.trim()) name.value = String(j.name).trim();
-        if (j.note) note.value = note.value.trim() ? note.value.trim() + '\n' + String(j.note).trim() : String(j.note).trim();
-        const g = String(j.gender || '').trim();
-        genderHint.textContent = (/^(女|男)$/.test(g) ? `AI 觉得是「${g}」${j.genderWhy ? '，依据：' + String(j.genderWhy).slice(0, 60) : ''}。对的话在上面选一下。` : 'AI 从原文看不出性别，请自己选。') + ' 正文、番外、整理前情、讨论每次都会带上这张卡。';
-        aiStatus.textContent = '整理好了，看一下、改一改再保存。';
+        const fill = { name: String(j.name || '').trim(), gender: String(j.gender || '').trim(), genderWhy: String(j.genderWhy || ''), note: String(j.note || '').trim() };
+        if (editorOpen) {
+          applyFill(fill);
+          aiStatus.textContent = '整理好了，看一下、改一改再保存。';
+        } else {
+          // 编辑器已经关了：结果存成草稿，下次打开主角编辑器自动填进来
+          const fresh = await db.get('stories', id);
+          if (fresh) { fresh.pendingProtagonistFill = { at: Date.now(), ...fill }; fresh.updatedAt = Date.now(); await db.put('stories', fresh); story.pendingProtagonistFill = fresh.pendingProtagonistFill; }
+          if (!destroyed) { draw(); toast('主角资料草稿好了，在角色页顶部'); }
+        }
       } catch (e) {
-        aiStatus.textContent = '没整理成：' + (e?.message || e);
-      } finally { aiBtn.disabled = false; }
+        if (editorOpen) aiStatus.textContent = '没整理成：' + (e?.message || e);
+        else if (!destroyed) toast('主角资料没整理成：' + (e?.message || e), 4000);
+      } finally { aiRuns.delete('fill'); aiBtn.disabled = false; }
     }
     s.foot.append(el('button', { class: 'btn ghost', onclick: () => s.close() }, '取消'),
       el('button', { class: 'btn primary', onclick: async (e) => {
@@ -308,12 +329,13 @@ export async function render(root, { id }) {
           const fresh = await db.get('stories', id);
           if (!fresh) throw new Error('找不到这个故事');
           fresh.protagonist = { ...fresh.protagonist, name: name.value.trim(), gender: gender.value, note: note.value.trim(), publicProfile: profile.value.trim() };
+          fresh.pendingProtagonistFill = null;
           const edits = fields.filter(({field,input}) => input.value.trim() !== (current[field]?.value || ''));
           if (edits.length) fresh.protagonist = applyProtagonistChanges(fresh.protagonist,
             edits.map(({field,input}) => ({field,value:input.value.trim(),valid:true})), anchor);
           fresh.updatedAt = Date.now();
           await db.put('stories', fresh);
-          story.protagonist = fresh.protagonist;
+          story.protagonist = fresh.protagonist; story.pendingProtagonistFill = null;
           s.close(); toast('主角卡已保存'); draw();
         } catch (error) { toast('保存失败：' + error.message); }
         finally { button.disabled = false; }

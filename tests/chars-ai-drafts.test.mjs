@@ -34,7 +34,7 @@ beforeEach(async () => {
   localStorage.clear(); document.body.innerHTML='<div id="fixture"></div><div id="toast"></div>'; root=document.querySelector('#fixture');
   requests=[]; responses=[]; gate=null; confirmAnswer = true;
   for(const store of ['stories','nodes','extras','connections']) for(const item of await db.all(store)) await db.del(store,item.id);
-  for(const item of await db.all('kv')) await db.del('kv',item.id ?? item.key);
+  for(const item of await db.all('kv')) { const k = item.id ?? item.key; if (typeof k === 'string') await db.del('kv', k); }
   await db.put('connections',{id:'qa-conn',format:'openai',name:'测试连接',baseUrl:'https://model.qa.example/v1',apiKey:'virtual-key',model:'test',stream:false,maxTokens:2048});
   await db.kvSet('relay',{on:false});
   globalThis.fetch=async(url,init)=>{ requests.push({url,body:JSON.parse(init.body)}); if(gate) return gate.then(()=>okResponse(responses.shift()??'默认回复')); return okResponse(responses.shift()??'默认回复'); };
@@ -59,5 +59,30 @@ test('拆角色卡：关掉窗口不中止，跑完存成草稿，确认后才�
     button('添加选中的').click();
     await wait(async () => (await getStory()).cards.some(c => c.name === '沈青'));
     assert.equal((await getStory()).pendingCardDrafts, null);
+  } finally { dispose(); }
+});
+
+test('补主角：编辑器关掉后跑完存成草稿，重开编辑器自动填回', async () => {
+  const { story } = await seedStory();
+  story.protagonist = { name: '', gender: '', note: '' };
+  await db.put('stories', story);
+  responses.push('{"name":"林舟","gender":"男","genderWhy":"他入职设计公司","note":"设计公司新人，学姐沈青带他。"}');
+  let release; gate = new Promise(r => { release = r; });
+  const dispose = await chars.render(root, { id: 'story-qa' });
+  try {
+    button('编辑').click();
+    await wait(() => button('从设定补充初始资料'));
+    button('从设定补充初始资料').click();
+    await wait(() => requests.length === 1);
+    assert.equal(dispose.busy(), true);
+    root.querySelector('.sheet [aria-label="关闭"]').click();   // 关掉编辑器不中止
+    release();
+    await wait(async () => (await getStory()).pendingProtagonistFill?.name === '林舟');
+    await wait(() => button('主角资料草稿待确认', root));
+    button('主角资料草稿待确认', root).click();
+    await wait(() => {
+      const input = [...root.querySelectorAll('.sheet input')].find(i => i.placeholder === '填写主角名字');
+      return input && input.value === '林舟';
+    });
   } finally { dispose(); }
 });
