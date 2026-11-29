@@ -63,6 +63,8 @@ export async function render(root, { id }) {
   story.cards = story.cards || [];
   const nodes = new Map((await db.byStory(id)).map((n) => [n.id, n]));
   const opened = new Set();
+  let destroyed = false;
+  const aiRuns = new Set();   // 正在跑的角色页 AI 操作（拆卡/补主角/更新主角卡）：跑的时候切走不停，跑完存草稿
 
   const saveNow = async () => {
     story.updatedAt = Date.now();
@@ -318,9 +320,22 @@ export async function render(root, { id }) {
       } }, '保存'));
   }
 
+  function pendingBar() {
+    const bar = el('div', { class: 'row', style: { marginBottom: '10px', flexWrap: 'wrap', gap: '8px' } });
+    if (story.pendingCardDrafts?.drafts?.length)
+      bar.append(el('button', { class: 'chip', onclick: () => openSplitReview() }, `📇 ${story.pendingCardDrafts.drafts.length} 张角色卡草稿待确认`));
+    if (story.pendingProtagonistUpdate?.changes?.length)
+      bar.append(el('button', { class: 'chip', onclick: () => openProtUpdateReview() }, `主角卡更新建议待确认（${story.pendingProtagonistUpdate.changes.length} 条）`));
+    if (story.pendingProtagonistFill)
+      bar.append(el('button', { class: 'chip', onclick: () => editProtagonist() }, '主角资料草稿待确认'),
+        el('button', { class: 'chip', onclick: async () => { if (!confirm('丢弃这份主角资料草稿？')) return; story.pendingProtagonistFill = null; await saveNow(); draw(); } }, '丢弃草稿'));
+    bar.style.display = bar.childElementCount ? '' : 'none';
+    return bar;
+  }
+
   function draw() {
     wrap.replaceChildren();
-    wrap.append(protagonistEl());
+    wrap.append(pendingBar(), protagonistEl());
     const m = cp();
     if (m && story.cards.some((c) => m.mem.cards?.[c.name])) {
       wrap.append(el('div', { class: 'hint', style: { margin: '0 2px 12px' } },
@@ -456,7 +471,64 @@ export async function render(root, { id }) {
     ].filter(Boolean));
   }
 
+  let splitSession = null;   // 正在跑的拆卡：{ ctrl, sheetOpen, sheet, statusEl, intro }
+
+  function openSplitSheet(session) {
+    const s = sheet({ host: root, title: '从设定和剧情里拆角色卡', onClose: () => { session.sheetOpen = false; session.sheet = null; session.statusEl = null; } });
+    session.sheetOpen = true; session.sheet = s;
+    const status = el('div', { class: 'thinking', text: '正在整理' });
+    session.statusEl = status;
+    s.body.append(el('div', { class: 'hint', style: { marginTop: 0 } }, session.intro), status);
+    s.foot.append(el('button', { class: 'btn ghost', onclick: () => { session.ctrl.abort('user'); s.close(); } }, '取消'),
+      el('button', { class: 'btn', onclick: () => s.close() }, '先切走，跑完存草稿'));
+    return s;
+  }
+
+  function openSplitReview(sheetToUse = null) {
+    const data = story.pendingCardDrafts;
+    if (!data?.drafts?.length) return;
+    const drafts = data.drafts;
+    const s = sheetToUse || sheet({ host: root, title: '角色卡草稿' });
+    const existing = new Set(story.cards.flatMap((c) => splitNames(c)));
+    const dup = (d) => splitNames(d).some((n) => existing.has(n));
+    const checks = drafts.map((d) => {
+      const cb = el('input', { type: 'checkbox' });
+      cb.checked = !dup(d);
+      return cb;
+    });
+    s.body.replaceChildren(
+      el('div', { class: 'hint', style: { marginTop: 0 } }, '这是 AI 拆好的草稿，还没加进角色卡。勾选后点“添加选中的”。'),
+      ...drafts.map((d, i) => el('label', { class: 'card', style: { display: 'flex', gap: '10px', alignItems: 'flex-start' } }, checks[i],
+        el('div', { style: { flex: 1 } },
+          el('div', { style: { fontWeight: 600 } }, d.name, d.core ? el('span', { class: 'badge', text: '常驻' }) : null, dup(d) ? el('span', { class: 'badge', text: '已有同名' }) : null),
+          el('div', { class: 'hint', style: { marginTop: '4px' }, text: (d.initial || d.base || '').slice(0, 120) })))));
+    s.foot.replaceChildren(
+      el('button', { class: 'btn ghost', onclick: async () => {
+        if (!confirm('丢弃这份角色卡草稿？')) return;
+        const fresh = await db.get('stories', id);
+        if (fresh) { fresh.pendingCardDrafts = null; fresh.updatedAt = Date.now(); await db.put('stories', fresh); }
+        story.pendingCardDrafts = null;
+        s.close(); draw(); toast('草稿已丢弃');
+      } }, '丢弃草稿'),
+      el('button', { class: 'btn ghost', onclick: () => s.close() }, '先不添加'),
+      el('button', { class: 'btn primary', onclick: async () => {
+        const picked = drafts.filter((_, i) => checks[i].checked);
+        const fresh = await db.get('stories', id);
+        if (!fresh) return;
+        const names = new Set((fresh.cards || []).map(card => card.name));
+        const additions = picked.filter(card => !names.has(card.name));
+        fresh.cards = [...(fresh.cards || []), ...additions];
+        fresh.pendingCardDrafts = null;
+        fresh.updatedAt = Date.now();
+        await db.put('stories', fresh);
+        story.cards = fresh.cards; story.pendingCardDrafts = null;
+        s.close(); toast(`加了 ${additions.length} 张角色卡，记得逐个过目`); draw();
+      } }, '添加选中的'));
+  }
+
   async function aiSplit() {
+    if (splitSession) { if (!splitSession.sheetOpen) openSplitSheet(splitSession); return; }
+    if (story.pendingCardDrafts?.drafts?.length && !confirm('已有一份没确认的角色卡草稿，再次拆卡会覆盖它。继续？')) return;
     const path = pathTo(nodes, story.headId);
     const chs = chaptersOf(path);
     const m = cp();
@@ -473,13 +545,8 @@ export async function render(root, { id }) {
     if (!story.world?.trim() && !picked.length) { toast('先写世界设定，或者玩几章'); return; }
     const conn = await resolveConnection(story);
     if (!conn) { toast('先在设置里添加连接'); return; }
-    const s = sheet({ host: root, title: '从设定和剧情里拆角色卡' });
-    const status = el('div', { class: 'thinking', text: '正在整理' });
     const range = picked.length ? `第 ${picked[0].no}–${picked[picked.length - 1].no} 章` : '';
-    s.body.append(el('div', { class: 'hint', style: { marginTop: 0 } },
-      `用「${connLabel(conn)}」读一遍${story.world?.trim() ? '世界设定' : ''}${m && picked.length && picked[0].no > 1 ? '、前情档案' : ''}${picked.length ? `${story.world?.trim() ? '和' : ''}最近的剧情（${range}，约 ${used} 字）` : ''}，整理出角色卡草稿。已经有卡的不会重复；没写到的栏留空。`), status);
-    const ctrl = new AbortController();
-    s.foot.append(el('button', { class: 'btn ghost', onclick: () => { ctrl.abort('user'); s.close(); } }, '取消'));
+    const intro = `用「${connLabel(conn)}」读一遍${story.world?.trim() ? '世界设定' : ''}${m && picked.length && picked[0].no > 1 ? '、前情档案' : ''}${picked.length ? `${story.world?.trim() ? '和' : ''}最近的剧情（${range}，约 ${used} 字）` : ''}，整理出角色卡草稿。已经有卡的不会重复；没写到的栏留空。关掉这个窗口不会中止，跑完会存成草稿，在角色页顶部点开确认。`;
     const have = story.cards.filter((c) => c.name?.trim()).map((c) => c.name.trim() + (c.aliases?.trim() ? '（' + c.aliases.trim() + '）' : ''));
     const prompt = '下面是一个文字互动小说的' + [story.world?.trim() ? '世界设定' : '', picked.length ? '已经玩过的剧情' : ''].filter(Boolean).join('和') +
       '。请把其中除主角（玩家扮演的“你”）以外、有名有姓、会反复出现的角色，整理成角色卡草稿。剧情里新登场的角色（包括设定里没有的）也要整理。\n' +
@@ -489,66 +556,61 @@ export async function render(root, { id }) {
       [story.world?.trim() ? '【世界设定】\n' + story.world.trim() : '',
         m && picked.length && picked[0].no > 1 ? '【前情档案（更早的剧情）】\n' + memoryText(m.mem) : '',
         picked.length ? `【最近的剧情：${range}】\n` + picked.map((x) => x.block).join('\n\n') : ''].filter(Boolean).join('\n\n');
+    const ctrl = new AbortController();
+    const session = splitSession = { ctrl, sheetOpen: false, sheet: null, statusEl: null, intro };
+    aiRuns.add('split');
+    openSplitSheet(session);
     let raw = '';
     try {
       const r = await pageRequest(conn, {
         system: '你是资料整理助手，只输出 JSON。', messages: [{ role: 'user', content: prompt }], maxTokens: 8000, signal: ctrl.signal,
-        onText: (_d, full) => { raw = full; status.textContent = `正在整理（已收到 ${full.length} 字）`; },
+        onText: (_d, full) => { raw = full; if (session.statusEl) session.statusEl.textContent = `正在整理（已收到 ${full.length} 字）`; },
       });
       raw = r.text;
       const u = normalizeUsage(r.usage, { inChars: prompt.length + 20, outChars: raw.length });
       recordUsage({ kind: '拆角色卡', storyId: story.id, model: conn.model, usage: u, cost: computeCost(u, conn) });
+      let arr = null;
+      try {
+        const a = raw.indexOf('['), b = raw.lastIndexOf(']');
+        arr = JSON.parse(raw.slice(a, b + 1));
+        if (!Array.isArray(arr)) throw new Error('不是数组');
+      } catch { throw Object.assign(new Error('模型返回的格式看不懂，可以再试一次或换个模型。'), { raw }); }
+      const txt = (v) => (Array.isArray(v) ? v.join('\n') : String(v ?? '')).trim();
+      const drafts = arr.filter((x) => x && x.name).map((x) => ({
+        id: uid(), name: String(x.name).trim(), aliases: txt(x.aliases), core: x.core === true || x.core === 'true',
+        initial: txt(x.initial), base: txt(x.base), voice: txt(x.voice), forbid: txt(x.forbid),
+        arc: '', now: txt(x.now), relation: txt(x.relation),
+      }));
+      // 结果先存成草稿（写回数据库为准）：窗口关了、页面切走都找得回，确认后才加进角色卡
+      const fresh = await db.get('stories', id);
+      if (fresh) {
+        fresh.pendingCardDrafts = drafts.length ? { at: Date.now(), drafts } : null;
+        fresh.updatedAt = Date.now();
+        await db.put('stories', fresh);
+        story.pendingCardDrafts = fresh.pendingCardDrafts;
+      }
+      if (!destroyed) {
+        draw();
+        if (session.sheetOpen && session.sheet) openSplitReview(session.sheet);
+        else if (drafts.length) toast('角色卡草稿好了，在角色页顶部');
+        else toast('没找到还没建卡的角色');
+      }
     } catch (e) {
-      if (e.kind === 'aborted') return;
-      status.className = 'err'; status.textContent = '整理失败：' + e.message + (e.hint ? '。' + e.hint : '');
-      return;
+      if (e?.kind === 'aborted') { /* 点了取消：不留草稿 */ }
+      else if (session.sheetOpen && session.statusEl) {
+        session.statusEl.className = 'err';
+        session.statusEl.replaceChildren(e.message, ...(e.raw ? [el('pre', { class: 'raw', text: e.raw.slice(0, 1500) })] : []));
+      }
+      else if (!destroyed) toast('拆角色卡失败：' + (e?.message || e), 4000);
+    } finally {
+      aiRuns.delete('split');
+      if (splitSession === session) splitSession = null;
     }
-    let arr = null;
-    try {
-      const a = raw.indexOf('['), b = raw.lastIndexOf(']');
-      arr = JSON.parse(raw.slice(a, b + 1));
-      if (!Array.isArray(arr)) throw new Error('不是数组');
-    } catch {
-      status.className = 'err';
-      status.replaceChildren('模型返回的格式看不懂，可以再试一次或换个模型。', el('pre', { class: 'raw', text: raw.slice(0, 1500) }));
-      return;
-    }
-    const existing = new Set(story.cards.flatMap((c) => splitNames(c)));
-    const txt = (v) => (Array.isArray(v) ? v.join('\n') : String(v ?? '')).trim();
-    const drafts = arr.filter((x) => x && x.name).map((x) => ({
-      id: uid(), name: String(x.name).trim(), aliases: txt(x.aliases), core: x.core === true || x.core === 'true',
-      initial: txt(x.initial), base: txt(x.base), voice: txt(x.voice), forbid: txt(x.forbid),
-      arc: '', now: txt(x.now), relation: txt(x.relation),
-    }));
-    const dup = (d) => splitNames(d).some((n) => existing.has(n));
-    status.remove();
-    if (!drafts.length) { s.body.append(el('div', { class: 'hint', text: '没找到还没建卡的角色。' })); return; }
-    const checks = drafts.map((d) => {
-      const cb = el('input', { type: 'checkbox' });
-      cb.checked = !dup(d);
-      s.body.append(el('label', { class: 'card', style: { display: 'flex', gap: '10px', alignItems: 'flex-start' } }, cb,
-        el('div', { style: { flex: 1 } },
-          el('div', { style: { fontWeight: 600 } }, d.name, d.core ? el('span', { class: 'badge', text: '常驻' }) : null, dup(d) ? el('span', { class: 'badge', text: '已有同名' }) : null),
-          el('div', { class: 'hint', style: { marginTop: '4px' }, text: (d.initial || d.base || '').slice(0, 120) }))));
-      return cb;
-    });
-    s.foot.replaceChildren(
-      el('button', { class: 'btn ghost', onclick: () => s.close() }, '取消'),
-      el('button', {
-        class: 'btn primary',
-        onclick: async () => {
-          const picked = drafts.filter((_, i) => checks[i].checked);
-          const fresh = await db.get('stories', id);
-          if (!fresh) return;
-          const names = new Set((fresh.cards || []).map(card => card.name));
-          const additions = picked.filter(card => !names.has(card.name));
-          fresh.cards = [...(fresh.cards || []), ...additions];
-          fresh.updatedAt = Date.now();
-          await db.put('stories', fresh); story.cards = fresh.cards; s.close(); toast(`加了 ${additions.length} 张角色卡，记得逐个过目`); redraw();
-        },
-      }, '添加选中的'));
   }
 
   draw();
-  return () => { window.removeEventListener('moyu:checkpoint', onCheckpoint); window.removeEventListener('moyu:cards', onCards); unwatch(); };
+  const cleanup = () => { destroyed = true; window.removeEventListener('moyu:checkpoint', onCheckpoint); window.removeEventListener('moyu:cards', onCards); unwatch(); };
+  cleanup.busy = () => aiRuns.size > 0;
+  cleanup.show = () => { if (!destroyed) draw(); };
+  return cleanup;
 }
