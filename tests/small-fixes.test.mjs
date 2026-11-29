@@ -104,3 +104,11 @@ test('设置页阅读区有“生成时自动跟随到底部”开关，默认�
     assert.ok(!getPrefs().followStream);
   } finally { dispose(); }
 });
+
+test('深色模式原生控件兜底：声明 color-scheme，裸控件用全站变量上色', async () => {
+  const css = await readFile(new URL('../css/app.css', import.meta.url), 'utf8');
+  assert.ok(css.includes('color-scheme: light dark'));
+  const fallback = css.slice(css.indexOf('原生控件兜底'), css.indexOf('原生控件兜底') + 500);
+  assert.ok(fallback.includes('select, textarea'));
+  assert.ok(fallback.includes('background: var(--bg); border: 1px solid var(--line)'));
+});

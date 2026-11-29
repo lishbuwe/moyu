@@ -439,7 +439,7 @@ export async function render(root, { id }) {
     scroller.scrollLeft = 0;
     if (focusId) {
       requestAnimationFrame(() => {
-        const target = feed.querySelector(`[data-id="${CSS.escape(focusId)}"]`);
+        const target = [...feed.querySelectorAll('[data-id]')].find((n) => n.dataset.id === focusId);
         if (!target) return;
         scroller.scrollTop += target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientTop;
       });

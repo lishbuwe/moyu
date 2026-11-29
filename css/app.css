@@ -1,5 +1,6 @@
 /* 墨游 · 样式 */
 :root {
+  color-scheme: light dark;   /* 主题跟着系统深浅走，原生控件和滚动条也按同色系渲染 */
   --bg: #f6f3ee;
   --reading-swatch-0: #393538;
   --reading-swatch-1: #70472d;
@@ -59,6 +60,13 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); c
 body { font-family: var(--ui-font); font-size: 15px; overscroll-behavior: none; }
 button, input, textarea, select { font: inherit; color: inherit; }
 a { color: var(--accent); }
+/* 原生控件兜底：没套 .field 等样式的选择框、输入框用全站变量上色，深色下不露白底。
+   已专门写过样式的控件（.field 里、输入框区的）靠更高的选择器优先级，不受这条影响 */
+select, textarea,
+input[type=text], input[type=number], input[type=url], input[type=password], input[type=search], input[type=email], input:not([type]) {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px;
+}
+button { background: transparent; }
 
 /* 整个应用和弹出层都钉在“可见区域”上：iPhone 键盘弹出时，可见区域变矮、还可能被系统平移，
    用 --vv-top / --app-h 跟着走，内容就永远在键盘上方 */
