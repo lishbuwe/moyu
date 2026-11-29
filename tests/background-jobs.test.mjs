@@ -9,7 +9,8 @@ for (const key of ['window','document','Node','Event','CustomEvent','localStorag
 globalThis.indexedDB = indexedDB; globalThis.IDBKeyRange = IDBKeyRange;
 globalThis.getComputedStyle = dom.window.getComputedStyle.bind(dom.window);
 globalThis.requestAnimationFrame = fn => setTimeout(fn, 0); globalThis.cancelAnimationFrame = clearTimeout;
-globalThis.confirm = () => true;
+let confirmAnswer = true;
+globalThis.confirm = () => confirmAnswer;
 dom.window.HTMLElement.prototype.scrollIntoView = function() {};
 const style = document.createElement('style'); style.textContent = await readFile(new URL('../css/app.css', import.meta.url), 'utf8'); document.head.append(style);
 const { db } = await import('../js/db.js');
@@ -33,7 +34,7 @@ async function seedStory() {
 beforeEach(async () => {
   Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'});
   localStorage.clear(); document.body.innerHTML='<div id="fixture"></div><div id="toast"></div>'; root=document.querySelector('#fixture');
-  requests=[]; responses=[]; gate=null;
+  requests=[]; responses=[]; gate=null; confirmAnswer = true;
   for(const store of ['stories','nodes','extras','connections']) for(const item of await db.all(store)) await db.del(store,item.id);
   for(const item of await db.all('kv')) await db.del('kv',item.id ?? item.key).catch(()=>{});
   await db.put('connections',{id:'qa-conn',format:'openai',name:'测试连接',baseUrl:'https://model.qa.example/v1',apiKey:'virtual-key',model:'test',stream:false,maxTokens:2048});
@@ -106,9 +107,48 @@ test('讨论生成新故事：不在前台时存成草稿，回来点开才是�
     assert.ok(button('📖 新故事草稿待确认', root));
     Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'});
     button('📖 新故事草稿待确认', root).click();
+    await wait(() => button('打开编辑器'));
+    button('打开编辑器').click();
     await wait(() => root.querySelector('.sheet') && [...root.querySelectorAll('input')].some(i => i.value === '海边小镇'));
     root.querySelector('.sheet [aria-label="关闭"]').click();   // 关掉编辑器不清草稿
     assert.ok((await getDiscussion(d.id)).pendingNewStory);
+  } finally { dispose(); }
+});
+
+test('待确认草稿可以丢弃；再次整理覆盖旧草稿前要先确认', async () => {
+  const { story } = await seedStory();
+  const d = newDiscussion(story.id, '草稿管理');
+  d.messages.push({ role:'user', content:'聊聊规则' }, { role:'assistant', content:'结论先放着。' });
+  d.pendingChanges = { at: 1, cost: 0, changes: [{ id:'c1', target:'rules', op:'append', name:'', field:'', old:'', text:'旧草稿的一条', title:'', opening:'', why:'', dest:'story', on:true }] };
+  d.pendingNewStory = { title:'旧新故事', world:'旧世界', opening:'旧开场', rulesExtra:'' };
+  await saveDiscussion(d);
+  const dispose = await discussion.render(root, { id: d.id });
+  try {
+    // 丢弃新故事草稿
+    assert.ok(button('📖 新故事草稿待确认', root));
+    button('📖 新故事草稿待确认', root).click();
+    await wait(() => button('丢弃草稿'));
+    button('丢弃草稿').click();
+    await wait(async () => (await getDiscussion(d.id)).pendingNewStory === null);
+    await wait(() => !button('📖 新故事草稿待确认', root));
+    // 覆盖确认选“否”：不发请求，旧修改草稿原样保留
+    confirmAnswer = false;
+    button('✍️ 整理成修改').click();
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(requests.length, 0);
+    assert.equal((await getDiscussion(d.id)).pendingChanges.changes[0].text, '旧草稿的一条');
+    // 覆盖确认选“是”：正常整理，新草稿替换旧的
+    confirmAnswer = true;
+    responses.push(JSON.stringify({ changes:[{ target:'rules', text:'新草稿的一条', why:'' }] }));
+    button('✍️ 整理成修改').click();
+    await wait(async () => (await getDiscussion(d.id)).pendingChanges?.changes[0]?.text === '新草稿的一条');
+    root.querySelector('.sheet [aria-label="关闭"]')?.click();   // 整理完自动打开的确认窗先关掉
+    // 丢弃修改草稿
+    button('📝 1 条修改待确认', root).click();
+    await wait(() => button('丢弃草稿'));
+    button('丢弃草稿').click();
+    await wait(async () => (await getDiscussion(d.id)).pendingChanges === null);
+    await wait(() => !button('📝 1 条修改待确认', root));
   } finally { dispose(); }
 });
 

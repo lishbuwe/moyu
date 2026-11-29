@@ -258,6 +258,7 @@ async function renderChat(root, id) {
   async function makeChanges() {
     if (ctrl) { toast('等这条回复写完再整理'); return; }
     if (!d.messages.some((m) => m.role === 'assistant' && m.content?.trim())) { toast('先聊几句再整理'); return; }
+    if (d.pendingChanges?.changes?.length && !confirm('已有一份没确认的修改草稿，再次整理会覆盖它。继续？')) return;
     let sheetOpen = true;
     let cancelled = false;
     const s = sheet({ host: root, title: '整理成修改', onClose: () => { sheetOpen = false; } });
@@ -334,7 +335,15 @@ async function renderChat(root, id) {
       setTimeout(() => autoGrow(txt, 0.3), 0);
     }
     s.body.append(status, list);
-    s.foot.replaceChildren(el('button', { class: 'btn ghost', onclick: () => s.close() }, '先不写回'), applyBtn);
+    const discardBtn = el('button', { class: 'btn ghost', onclick: async () => {
+      if (!confirm('丢弃这份修改草稿？还没写回的内容会没掉。')) return;
+      d.pendingChanges = null;
+      await saveDiscussion(d);
+      drawPendingDrafts();
+      s.close();
+      toast('草稿已丢弃');
+    } }, '丢弃草稿');
+    s.foot.replaceChildren(discardBtn, el('button', { class: 'btn ghost', onclick: () => s.close() }, '先不写回'), applyBtn);
     count();
     applyBtn.onclick = async () => {
       applyBtn.disabled = true;
@@ -357,7 +366,29 @@ async function renderChat(root, id) {
     };
   }
 
+  // 点草稿入口先到这张小卡：可以丢弃，也可以打开编辑器；编辑器里取消不会清草稿
   async function openPendingNewStory() {
+    const prefill = d.pendingNewStory;
+    if (!prefill) return;
+    const s = sheet({ host: root, title: '新故事草稿' });
+    s.body.append(
+      el('div', { class: 'hint', text: '这是根据讨论生成的草稿，还没建故事。打开编辑器确认后才会创建。' }),
+      el('div', { class: 'card' },
+        el('div', { text: prefill.title || '（未命名）' }),
+        prefill.world ? el('div', { class: 'hint', text: prefill.world.slice(0, 120) }) : null));
+    s.foot.append(
+      el('button', { class: 'btn ghost', onclick: async () => {
+        if (!confirm('丢弃这份新故事草稿？')) return;
+        d.pendingNewStory = null;
+        await saveDiscussion(d);
+        drawPendingDrafts();
+        s.close();
+        toast('草稿已丢弃');
+      } }, '丢弃草稿'),
+      el('button', { class: 'btn primary', onclick: () => { s.close(); void openNewStoryEditor(); } }, '打开编辑器'));
+  }
+
+  async function openNewStoryEditor() {
     const prefill = d.pendingNewStory;
     if (!prefill) return;
     const st = await openStoryEditor(null, prefill, root);
@@ -372,6 +403,7 @@ async function renderChat(root, id) {
   async function makeNewStory() {
     if (ctrl) { toast('等这条回复写完再生成'); return; }
     if (!d.messages.some((m) => m.role === 'assistant' && m.content?.trim())) { toast('先聊一聊新故事的设定，再生成'); return; }
+    if (d.pendingNewStory && !confirm('已有一份没确认的新故事草稿，再次生成会覆盖它。继续？')) return;
     toast('正在根据讨论整理新故事…', 4000);
     try {
       const { system } = await buildDiscussContext(d);
@@ -385,7 +417,7 @@ async function renderChat(root, id) {
       d.pendingNewStory = prefill;
       await saveDiscussion(d);
       drawPendingDrafts();
-      if (!destroyed && document.visibilityState === 'visible') await openPendingNewStory();
+      if (!destroyed && document.visibilityState === 'visible') await openNewStoryEditor();
       else toast('新故事草稿已生成，回到讨论页点开确认', 4000);
     } catch (e) {
       if (!(e instanceof ApiError && e.kind === 'aborted') && e?.message !== 'no conn') toast('生成失败：' + (e?.message || e), 4000);
