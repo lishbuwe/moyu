@@ -18,6 +18,7 @@ const { newDiscussion, saveDiscussion } = await import('../js/discuss.js');
 const discussion = await import('../js/views/discuss.js');
 const play = await import('../js/views/play.js');
 const settings = await import('../js/views/settings.js');
+const memoryView = await import('../js/views/memory.js');
 const { getPrefs, setPrefs } = await import('../js/state.js');
 let requests = [], responses = [], root;
 const wait = async fn => { for (let i=0;i<300;i++) { if(await fn()) return; await new Promise(r=>setTimeout(r,10)); } throw new Error('等待状态超时'); };
@@ -111,4 +112,27 @@ test('深色模式原生控件兜底：声明 color-scheme，裸控件用全站�
   const fallback = css.slice(css.indexOf('原生控件兜底'), css.indexOf('原生控件兜底') + 500);
   assert.ok(fallback.includes('select, textarea'));
   assert.ok(fallback.includes('background: var(--bg); border: 1px solid var(--line)'));
+});
+
+test('未决事项一览：最久没动的排前面并标来源章节，不改记忆数据', async () => {
+  const { story, nodes } = await seedStory();
+  const mem = { schema: 1, upTo: 10, early: '', earlyUpTo: 0, summaries: [], irreversible: [], corrections: [], items: [], threads: ['新线程', '老线程'], knowledge: [], offscreen: [], repeats: [], conflicts: [], unsure: [], cards: {}, runs: 1,
+    records: [
+      { id: 'r2', column: 'threads', event: '新线程', sourceFrom: 8, sourceTo: 9, sourceChapter: null, order: 0, invalidatedAt: null },
+      { id: 'r1', column: 'threads', event: '老线程', sourceFrom: 2, sourceTo: 2, sourceChapter: 2, order: 1, invalidatedAt: null },
+    ] };
+  nodes[1].checkpoint = mem;
+  await db.put('nodes', nodes[1]);
+  const dispose = await memoryView.render(root, { id: story.id });
+  try {
+    assert.ok(root.textContent.includes('未决事项一览（最久没动的排前面）'));
+    const iOld = root.textContent.indexOf('老线程');
+    const iNew = root.textContent.indexOf('新线程');
+    assert.ok(iOld > -1 && iNew > -1 && iOld < iNew);
+    assert.ok(root.textContent.includes('来自第 2 章'));
+    assert.ok(root.textContent.includes('来自第 8–9 章'));
+    const stored = (await db.get('nodes', 'a1')).checkpoint;
+    assert.deepEqual(stored.threads, ['新线程', '老线程']);
+    assert.equal(stored.records.length, 2);
+  } finally { dispose(); }
 });

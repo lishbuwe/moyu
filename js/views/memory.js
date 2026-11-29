@@ -8,7 +8,7 @@ import { pendingChapters, runArchivist, archivePause, archiveRecovery, archiving
 import { activeEdition, editionMemory, consolidationBatches } from '../consolidation.js';
 import { openEdition, editionRunning, editionRunInfo, onEditionRunChange } from './memory-edition.js';
 import { fmtMoney } from '../cost.js';
-import { migrateCheckpoints, projectColumns, syncStructured } from '../structured-memory.js';
+import { migrateCheckpoints, projectColumns, syncStructured, activeRecords } from '../structured-memory.js';
 
 export const DEFAULT_EVERY = 5;   // 默认每 5 章自动整理一次（律律 2026-11-28 定：10 章空窗太长会乱）
 
@@ -177,7 +177,20 @@ export async function render(root, { id }) {
       listArea('irreversible', '不可逆的事（永久保留，不会被压缩）'),
       listArea('corrections', '勘误（和上面冲突时以这里为准）', '改了早期章节的事实、或者发现档案记错了，写在这里。'),
       listArea('items', '物品与信物')));
+    // 未决事项一览（只读）：按来源批次从旧到新排，最久没动的排前面；数据来自结构化记录，不改任何记忆
+    const threadsOverview = () => {
+      if (!Array.isArray(m.records)) return null;
+      const list = activeRecords(m).filter(r => r.column === 'threads' && !r.dormant)
+        .sort((a, b) => (a.sourceTo - b.sourceTo) || (a.sourceFrom - b.sourceFrom) || ((a.order || 0) - (b.order || 0)));
+      if (!list.length) return null;
+      return el('div', { class: 'field' },
+        el('label', { text: '未决事项一览（最久没动的排前面）' }),
+        ...list.map(r => el('div', { class: 'card', style: { marginBottom: '6px' } },
+          el('div', { text: r.event }),
+          el('div', { class: 'hint', text: r.sourceChapter ? `来自第 ${r.sourceChapter} 章` : `来自第 ${r.sourceFrom}–${r.sourceTo} 章` }))));
+    };
     section('暗线与信息差').append(el('div', {},
+      threadsOverview(),
       listArea('threads', '未决事项、未兑现的承诺、暗线'),
       listArea('knowledge', '信息差：谁知道什么、谁不知道', '防止角色开上帝视角。'),
       listArea('offscreen', '暗处动向：各角色接下来想做什么', '让角色在你不推的时候也会自己出手。'),
