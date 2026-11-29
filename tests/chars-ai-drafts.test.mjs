@@ -86,3 +86,27 @@ test('补主角：编辑器关掉后跑完存成草稿，重开编辑器自动�
     });
   } finally { dispose(); }
 });
+
+test('更新主角卡：关掉窗口跑完存成建议草稿，确认后才写进主角卡', async () => {
+  await seedStory();
+  responses.push('{"changes":[{"field":"identity","value":"设计公司新人，入职后由学姐沈青带","conflict":false,"evidence":[{"source":"chapter:1","quote":"入职设计公司"}]}]}');
+  let release; gate = new Promise(r => { release = r; });
+  const dispose = await chars.render(root, { id: 'story-qa' });
+  try {
+    button('根据当前剧情更新').click();
+    await wait(() => button('读取剧情并生成建议'));
+    button('读取剧情并生成建议').click();
+    await wait(() => requests.length === 1);
+    assert.equal(dispose.busy(), true);
+    root.querySelector('.sheet [aria-label="关闭"]').click();   // 关窗不中止
+    release();
+    await wait(async () => (await getStory()).pendingProtagonistUpdate?.changes?.length === 1);
+    await wait(() => button('主角卡更新建议待确认（1 条）', root));
+    assert.ok(!(await getStory()).protagonist.stateEntries?.length);   // 没确认前不写
+    button('主角卡更新建议待确认（1 条）', root).click();
+    await wait(() => button('保存勾选项'));
+    button('保存勾选项').click();
+    await wait(async () => (await getStory()).protagonist.stateEntries?.some(e => e.field === 'identity'));
+    assert.equal((await getStory()).pendingProtagonistUpdate, null);
+  } finally { dispose(); }
+});
