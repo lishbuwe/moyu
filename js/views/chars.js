@@ -1,5 +1,7 @@
 // 墨游 · 角色：照老版的“登场人物”卡片；点开看全部，编辑在弹出层里
 
+import { openGuest } from './guest-editor.js';
+import { forgetPermit, validateGuestName } from '../guests.js';
 import { db } from '../db.js';
 import { el, uid, toast, sheet, pickRawFile, saveFile } from '../util.js';
 import { connLabel, resolveConnection, go, setCurrentStory, watchStory, PLAY_KEYS } from '../state.js';
@@ -58,7 +60,7 @@ async function readCardFile() {
 }
 
 export async function render(root, { id }) {
-  const story = await db.get('stories', id);
+  let story = await db.get('stories', id);
   if (!story) { toast('找不到这个故事'); setCurrentStory(null); go(''); return; }
   story.cards = story.cards || [];
   const nodes = new Map((await db.byStory(id)).map((n) => [n.id, n]));
@@ -71,6 +73,12 @@ export async function render(root, { id }) {
     try { await db.put('stories', story); } catch { toast('保存失败'); }
   };
   const cp = () => latestCheckpoint(pathTo(nodes, story.headId));
+  const guestEditor = c => openGuest(story, c, fresh=>{
+    if (!fresh || destroyed) return;
+    unwatch();story=fresh;
+    unwatch=watchStory(story,null,PLAY_KEYS);
+    draw();
+  }).catch(e=>toast(e.message));
   const stateOf = (c) => {
     const m = cp();
     const s = memoryCard(m?.mem, c.name);
@@ -106,6 +114,8 @@ export async function render(root, { id }) {
         c.auto ? el('span', { class: 'badge ai', text: 'AI 新加' }) : null,
         el('span', { style: { flex: 1 } }),
         el('button', { class: 'btn small ghost', onclick: (e) => { e.stopPropagation(); editCard(c); } }, '编辑')),
+      c.guest ? el('div',{class:'row'}, el('span',{class:'hint'},'来自《'+c.guest.title+'》 · 第 '+c.guest.cutoff+' 章'),
+        el('button',{class:'btn small',onclick:()=>guestEditor(c)},'更新客串')) : null,
       c.aliases?.trim() ? el('div', { class: 'npc-alias', text: '也叫 ' + c.aliases.trim() }) : null,
       c.auto ? el('div', { class: 'npc-alias', text: `整理第 ${c.auto.from}–${c.auto.to} 章时自动建的，点“编辑”过目、保存后这个标记就去掉` }) : null,
       desc ? el('div', { class: 'npc-desc' + (isOpen ? '' : ' clamp'), text: isOpen ? (c.initial || c.base || '').trim() : desc }) : null,
@@ -421,7 +431,8 @@ export async function render(root, { id }) {
 
   function draw() {
     wrap.replaceChildren();
-    wrap.append(pendingBar(), protagonistEl());
+    wrap.append(pendingBar(), protagonistEl(),
+      el('button',{class:'btn block',style:{marginBottom:'12px'},onclick:()=>guestEditor(null)},'＋ 跨世界客串'));
     const m = cp();
     if (m && story.cards.some((c) => m.mem.cards?.[c.name])) {
       wrap.append(el('div', { class: 'hint', style: { margin: '0 2px 12px' } },
@@ -454,7 +465,7 @@ export async function render(root, { id }) {
   };
   window.addEventListener('moyu:checkpoint', onCheckpoint);
   window.addEventListener('moyu:cards', onCards);
-  const unwatch = watchStory(story, null, PLAY_KEYS);
+  let unwatch = watchStory(story, null, PLAY_KEYS);
 
   function editCard(existing, incoming = null) {
     const isNew = !existing;
@@ -511,8 +522,13 @@ export async function render(root, { id }) {
         class: 'btn danger', style: { marginRight: 'auto' },
         onclick: async () => {
           if (!confirm(`删除「${c.name || '这个角色'}」的角色卡？`)) return;
+          const prev=story.cards;
           story.cards = story.cards.filter((x) => x.id !== draftId);
-          await saveNow(); s.close(); redraw();
+          story.updatedAt=Date.now();
+          try { await db.put('stories',story); }
+          catch(e){story.cards=prev;toast(e.message);return;}
+          if (c.guest) await forgetPermit(id,draftId);
+          s.close(); redraw();
         },
       }, '删除'),
       el('button', { class: 'btn ghost', onclick: () => s.close() }, '取消'),
@@ -534,6 +550,8 @@ export async function render(root, { id }) {
               throw new Error('已有同名角色，请修改名字或打开对应的卡导入');
             }
             const updated = { ...target, ...fields, id: draftId, updatedAt: Date.now() };
+            if (target?.guest || cards.some(c=>c.guest && c.id!==draftId && splitNames(c).some(n=>splitNames(updated).includes(n))))
+              validateGuestName(fresh.story,updated);
             delete updated.auto;
             fresh.story.cards = target ? cards.map((x) => x.id === draftId ? updated : x) : [...cards, updated];
             fresh.story.updatedAt = Date.now();

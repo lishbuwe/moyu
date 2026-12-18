@@ -180,6 +180,9 @@ export const db = {
     await run('nodes', 'readwrite', (os) => { for (const n of nodes) os.delete(n.id); });
     const extras = await db.extrasOf(storyId);
     if (extras.length) await run('extras', 'readwrite', (os) => { for (const x of extras) os.delete(x.id); });
+    const story=await db.get('stories',storyId);
+    for(const c of story?.cards||[]) if(c.guest) await db.del('kv','guest.read.'+JSON.stringify([storyId,c.id]));
+    await db.del('kv','evidence.v1.'+storyId);
     await db.del('kv', 'extraEvidence.' + storyId);
     await db.del('stories', storyId);
   },
@@ -257,6 +260,7 @@ export async function exportAll({ includeKeys = false } = {}) {
   return {
     app: 'moyu', schema: SCHEMA, exportedAt: Date.now(),
     stories, nodes: backupNodes(nodes), extras: backupExtras(extras), modules, packs, fwTemplates, fwBase, globalMemo, discussions,
+    researchTopics: await db.kvGet("research.topics.v1", []),
     connections: connections.map((c) => (includeKeys ? c : { ...c, apiKey: '' })),
     defaultRules, prefs,
   };
@@ -307,6 +311,7 @@ export async function importData(data) {
   if (data.fwBase && !(await db.kvGet('fwBase', null))) await db.kvSet('fwBase', data.fwBase);
   if (data.globalMemo && !(await db.kvGet('globalMemo', null))) await db.kvSet('globalMemo', data.globalMemo);
   let discussionsError = '';
+  if (data.researchTopics?.length) await (await import('./references.js')).restoreTopics(data.researchTopics);
   if (Array.isArray(data.discussions)) {
     try { await (await import('./discuss.js')).importDiscussions(data.discussions); }
     catch (error) { discussionsError = error?.message || String(error); }

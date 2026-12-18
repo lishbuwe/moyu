@@ -1,5 +1,6 @@
 // 墨游 · 游玩页
 
+import { appendGuestQuotes } from '../guests.js';
 import { enrich, describeEvidence } from '../evidence.js';
 import { db, exportStory } from '../db.js';
 import { thoughtPanel, el, uid, toast, menu, promptText, sheet, saveFile, autoGrow, insertAtCursor, approxTokens } from '../util.js';
@@ -593,6 +594,7 @@ export async function render(root, { id }) {
         const scene = path.findLast(n => n.role === 'assistant' && !isOoc(n) && n.text);
         const query = [userNode.text, userNode.director, extraDirector, rewriteNote,
           scene && parseReply(scene.text).body.slice(-200)].filter(Boolean).join(' ');
+        await appendGuestQuotes(story,ctx,query,budgetChars,ctrl.signal).catch(()=>{});
         await enrich({ story, ctx, path, query, writer: conn, budget: budgetChars, signal: ctrl.signal })
           .catch(() => { ctx.info.evidence = { status: '暂不可用，沿用原有资料' }; });
         if (ctrl.signal.aborted) throw new ApiError('aborted', '已停止');

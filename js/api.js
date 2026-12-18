@@ -1,3 +1,4 @@
+import { multimodal, blocks, encodeBlocks } from './vision.js';
 // 墨游 · 接口层
 // 支持两种格式：OpenAI 兼容（绝大多数中转站、DeepSeek、OpenRouter 等）和 Claude 原生。
 // 设计要点（针对旧版的问题）：
@@ -118,10 +119,14 @@ export function tidyMessages(messages) {
   const out = [];
   for (const m of messages) {
     if (!m || !m.content) continue;
-    const content=m.role==='assistant'?stripReasoning(m.content):m.content;
+    const content=m.role==='assistant'?stripReasoning(m.content):multimodal(m.content,m.role==='user'?m.images:null);
     if(!content)continue;
     const last = out[out.length - 1];
-    if (last && last.role === m.role) last.content += '\n\n' + content;
+    if (last && last.role === m.role) {
+      if(Array.isArray(last.content)||Array.isArray(content))
+        last.content=[...blocks(last.content),{type:'text',text:'\n\n'},...blocks(content)];
+      else last.content += '\n\n' + content;
+    }
     else out.push({ role: m.role, content });
   }
   if (out.length && out[0].role !== 'user') out.unshift({ role: 'user', content: '（故事从这里继续）' });
@@ -131,9 +136,9 @@ export function tidyMessages(messages) {
 function buildBody(format, conn, { system, messages, stream, maxTokens, cachePrefix = '', cacheName = '' }) {
   const mt = num(maxTokens) || num(conn.maxTokens) || 8000;
   const temp = num(conn.temperature);
-  const msgs = tidyMessages(messages);
+  const msgs = tidyMessages(messages).map(m=>({...m,content:encodeBlocks(m.content,format)}));
   if (format === 'gemini') return {
-    contents: msgs.map(m => ({role:m.role === 'assistant' ? 'model' : 'user', parts:[{text:m.content}]})),
+    contents: msgs.map(m => ({role:m.role === 'assistant' ? 'model' : 'user', parts:m.content})),
     ...(system && {systemInstruction:{parts:[{text:system}]}}),
     generationConfig:{maxOutputTokens:mt, ...(temp != null && {temperature:temp})}
   };

@@ -25,6 +25,7 @@ export async function saveDiscussion(d) {
 }
 export async function deleteDiscussion(id) {
   await db.del('kv', 'disc.' + id);
+  await db.del('kv', 'research.v1.' + id);
   const list = ((await db.kvGet('disc.index', null)) || []).filter((x) => x.id !== id);
   await db.kvSet('disc.index', list);
 }
@@ -85,7 +86,7 @@ export async function buildDiscussContext(d) {
     if (mods.length) add('规则模块库', '【规则模块库（各故事自己选择启用）】\n' + mods.map((m) => `〔${m.name}〕\n${(m.text || '').trim()}`).join('\n\n'));
     if (packNames.length) add('酒馆导入', '【从酒馆导入的预设和世界书（只列名字）】\n' + packNames.map((n) => '- ' + n).join('\n'));
     const stories = await db.all('stories');
-    if (stories.length) add('故事列表', '【用户现有的故事】\n' + stories.map((s) => `- ${s.title || '未命名'}：${(s.world || '').replace(/\s+/g, ' ').slice(0, 80)}`).join('\n'));
+    if (stories.length) add('故事列表', '【用户现有的故事】\n' + stories.map((s) => `- ${s.title || '未命名'}`).join('\n'));
   }
   parts.push({label:'最终输出要求',text:FINAL_OUTPUT_GUIDE});
   const system = parts.map((p) => p.text).join('\n\n');

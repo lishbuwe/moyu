@@ -203,3 +203,265 @@ test('角色手机生成、切换记录、返回与原文查看使用同一份�
     assert.equal((await db.get('stories',story.id)).headId,'a1');
   } finally {dispose();}
 });
+
+const guests=await import('../js/guests.js');
+const refs=await import('../js/references.js');
+const { getDiscussion,deleteDiscussion,chatMessages,buildDiscussContext }=await import('../js/discuss.js');
+const { buildContext }=await import('../js/prompt.js');
+const { exportAll,importData }=await import('../js/db.js');
+const { streamChat,tidyMessages }=await import('../js/api.js');
+const { compressPhoto,validPhoto }=await import('../js/vision.js');
+const picture={id:'img1',data:'data:image/jpeg;base64,/9j/AA=='};
+async function visitorFixture(){
+  const {story:host}=await seedStory();
+  const source={...host,id:'other',title:'旧港',headId:'dock',world:'银色风车',cards:[
+    {id:'visitor',name:'周原',aliases:'舟哥',initial:'周原是林舟的邻居。',voice:'舟哥去拿伞。',hardLimits:'不划船',now:'旧状态'}]};
+  const n={storyId:'other',id:'dock',parentId:null,role:'assistant',status:'done',kind:'play',
+    text:'# 离港\n\n周原送给林舟一把铜钥匙。\n\n舟哥登上了渡船。',
+    checkpoint:{upTo:1,irreversible:['周原曾救起林舟。'],cards:{周原:{relation:'林舟的挚友',now:'准备离港'}}}};
+  await db.put('stories',source);
+  await db.putMany('nodes',[n,{...n,id:'alt',text:'周原的铜钥匙在另一条线。'},{...n,id:'bad',status:'partial',text:'周原的铜钥匙在未完的章节。'}]);
+  const snap=guests.snapshot(await guests.readBranch(source.id),'npc:visitor');
+  return {host,source,n,snap,opts:{name:'小周',aliases:'老周',events:[0],linked:true}};
+}
+
+test('跨世界客串只引入当前线，区分同名主角、拒绝别名冲突，刷新保留本地进展',async()=>{
+  const {host,source,snap,opts}=await visitorFixture();
+  assert.equal(snap.fields.now,'准备离港');
+  assert.doesNotMatch(JSON.stringify(snap),/另一条线|未完的章节/);
+  assert.throws(()=>guests.guestCard(host,snap,{...opts,aliases:'林舟'}),/冲突/);
+  host.cards=await guests.saveGuest(host.id,snap,opts);
+  const c=host.cards[0];
+  assert.match(c.initial,/原世界的林舟的挚友/);
+  assert.match(c.initial,/小周曾救起原世界的林舟/);
+  assert.doesNotMatch(c.initial,/铜钥匙|旧状态/);
+  assert.equal(c.voice,'小周去拿伞。');assert.equal(c.hardLimits,'不划船');
+  assert.equal(c.relation,'');assert.equal(guests.entities(host).length,1);
+  assert.throws(()=>guests.guestCard(host,snap,opts),/已在本局/);
+  c.now='已经抵达';c.relation='一起打工';c.arc='换了工作';
+  const current=await db.get('stories',host.id);
+  current.cards=host.cards;await db.put('stories',current);
+  source.cards[0].initial='周原住在港口';await db.put('stories',source);
+  await assert.rejects(guests.saveGuest(host.id,snap,opts,c),/重新预览/);
+  const fresh=guests.snapshot(await guests.readBranch(source.id),snap.key);
+  const [updated]=await guests.saveGuest(host.id,fresh,opts,c);
+  assert.deepEqual([updated.id,updated.arc,updated.relation,updated.now],[c.id,c.arc,c.relation,c.now]);
+  assert.match(updated.initial,/小周住在港口/);
+  assert.equal((await guests.readBranch(source.id)).story.cards[0].name,'周原');
+});
+
+test('选开的客串补查绑定截止章、分支与本机，正文尊重预算和登场限制',async()=>{
+  const {host,source,n,snap,opts}=await visitorFixture();
+  host.cards=await guests.saveGuest(host.id,snap,opts);
+  const [card]=host.cards,lookup=()=>guests.guestQuotes(host,card,'铜钥匙');
+  assert.match((await lookup())[0].text,/小周送给原世界的林舟/);
+  const ctx=buildContext(host,[{id:'ask',role:'user',text:'小周，铜钥匙呢？'}]);
+  const signal=new AbortController().signal;
+  await guests.appendGuestQuotes(host,ctx,'铜钥匙',ctx.info.totalChars+20,signal);
+  assert.doesNotMatch(ctx.system,/客串旧事/);
+  await guests.appendGuestQuotes(host,ctx,'铜钥匙',60000,signal);
+  assert.match(ctx.system,/客串旧事 · 小周/);
+  const other=buildContext(host,[{id:'ask',role:'user',text:'铜钥匙呢？'}]);
+  await guests.appendGuestQuotes(host,other,'铜钥匙',60000,signal);
+  assert.doesNotMatch(other.system,/客串旧事/);
+  await db.put('nodes',{...n,id:'future',parentId:n.id,text:'周原把铜钥匙卖掉了。'});
+  source.headId='future';await db.put('stories',source);
+  assert.doesNotMatch(JSON.stringify(await lookup()),/卖掉/);
+  source.headId='alt';await db.put('stories',source);assert.deepEqual(await lookup(),[]);
+  source.headId=n.id;await db.put('stories',source);
+  await db.put('nodes',{...n,text:'周原把铜钥匙扔了。'});assert.deepEqual(await lookup(),[]);
+  await db.put('nodes',n);assert.equal((await lookup()).length,1);
+  await guests.forgetPermit(host.id,card.id);
+  assert.deepEqual(await lookup(),[]);
+  await db.delStory(source.id);assert.match((await db.get('stories',host.id)).cards[0].initial,/准备离港/);
+});
+
+test('角色页实际添加客串、切换来源人物、断开关联',async()=>{
+  const {host}=await visitorFixture();
+  const view=await import('../js/views/chars.js');
+  const dispose=await view.render(root,{id:host.id});
+  try {
+    button('＋ 跨世界客串').click();
+    const src=document.querySelector('[aria-label="来源故事"]');
+    await wait(()=>src.options.length===2);
+    src.value='other';src.dispatchEvent(new Event('change'));
+    const role=document.querySelector('[aria-label="来源人物"]');
+    await wait(()=>role.options.length===2);
+    assert.ok(button('加入本局').disabled);
+    role.value='npc:visitor';role.dispatchEvent(new Event('change'));
+    assert.equal(button('加入本局').disabled,false);button('加入本局').click();
+    await wait(()=>button('更新客串'));button('更新客串').click();
+    await wait(()=>button('转为本局角色'));button('转为本局角色').click();
+    await wait(()=>!button('更新客串'));
+    assert.equal((await db.get('stories',host.id)).cards[0].guest,undefined);
+  } finally {dispose();}
+});
+
+test('讨论检索按本地授权，过滤废线，番外与旧讨论需单独选择，旧引用变化后中止',async()=>{
+  const {source,n}=await visitorFixture();
+  const d=newDiscussion('','资料测试'),chat=newDiscussion('','旧讨论');
+  chat.messages=[{role:'user',content:'铜钥匙的来历',images:[picture]},{role:'assistant',content:'铜钥匙的猜想',streaming:true}];
+  await saveDiscussion(chat);await saveDiscussion(d);
+  await db.put('extras',{id:'x',storyId:'other',anchorId:n.id,anchorNo:1,cur:1,versions:[
+    {status:'done',text:'铜钥匙旧稿'},{status:'done',text:'铜钥匙新稿'}]});
+  const cfg=await refs.getScope(d.id);
+  assert.deepEqual(await refs.searchRefs(cfg,d.id,'铜钥匙'),[]);
+  assert.doesNotMatch((await buildDiscussContext(d)).system,/银色风车/);
+  cfg.stories=[source.id];
+  const hits=await refs.searchRefs(cfg,d.id,'铜钥匙');
+  assert.equal(hits.length,1);assert.match(hits[0].label,/旧港.*第 1 章/);
+  assert.deepEqual(await refs.resolveRefs(cfg,d.id,'铜钥匙'),[]);
+  cfg.extras=true;cfg.chats=[chat.id];cfg.auto=true;
+  const all=await refs.resolveRefs(cfg,d.id,'铜钥匙');
+  assert.equal(all.length,3);assert.match(refs.referenceBlock(all),/铜钥匙新稿/);
+  assert.doesNotMatch(JSON.stringify(all),/旧稿|另一条线|猜想|base64/);
+  assert.deepEqual(await refs.resolveRefs(cfg,d.id,'其他问题',hits),hits);
+  await db.put('stories',{...source,headId:'alt'});
+  await assert.rejects(refs.resolveRefs(cfg,d.id,'',hits),/重新选择/);
+  assert.doesNotMatch(JSON.stringify(await refs.searchRefs(cfg,d.id,'铜钥匙')),/新稿/);
+  await refs.saveScope(d.id,cfg);await deleteDiscussion(d.id);
+  assert.deepEqual((await refs.getScope(d.id)).stories,[]);
+});
+
+test('笔记保留历史，完整备份能恢复，恢复不覆盖本机修改或导入自动检索授权',async()=>{
+  let [a]=await refs.editTopic(null,{title:'地志',text:'铜钥匙与港口'});
+  const cfg={...await refs.getScope('local-test'),topics:[a.id],auto:true};
+  const hits=await refs.resolveRefs(cfg,'local-test','铜钥匙');
+  const [b]=await refs.editTopic(a,{title:'地志',text:'风车与街道'});
+  assert.equal(b.history[0].text,a.text);
+  await assert.rejects(refs.resolveRefs(cfg,'local-test','',hits),/重新选择/);
+  const backup=await exportAll();
+  await refs.editTopic(b,null);
+  await importData(backup);
+  const restored=(await refs.topicList()).find(x=>x.id===a.id);
+  assert.equal(restored.text,b.text);
+  await refs.editTopic(restored,{title:'地志',text:'改后'});
+  await importData(backup);
+  assert.equal((await refs.topicList()).find(x=>x.id===a.id).text,'改后');
+  assert.doesNotMatch(JSON.stringify(backup),/research.v1\./);
+});
+
+test('讨论资料库手选引用只发本轮，可查看来源，历史图片不随追问或写回重复发送',async()=>{
+  await visitorFixture();
+  const d=newDiscussion('story-qa','资料库联调');
+  d.pendingImages=[picture];await saveDiscussion(d);
+  const dispose=await discussion.render(root,{id:d.id});
+  try {
+    const ta=root.querySelector('textarea');
+    ta.value='铜钥匙';
+    button('资料库').click();await wait(()=>button('查找片段'));
+    const row=[...document.querySelectorAll('.mx-choice')].find(x=>x.textContent==='旧港');
+    row.querySelector('input').click();button('查找片段').click();
+    await wait(()=>button('加入本轮'));button('加入本轮').click();
+    button('保存范围与选择').click();
+    await wait(()=>button('资料库 · 本轮 1'));
+    assert.equal(requests.length,0);button('发送').click();await wait(()=>!dispose.busy());
+    const messages=requests[0].body.messages;
+    assert.match(messages[0].content,/周原送给林舟一把铜钥匙/);
+    assert.equal(messages.at(-1).content[1].image_url.url,picture.data);
+    assert.match(root.querySelector('.mx-receipt').textContent,/旧港.*第 1 章/);
+    assert.ok(button('资料库'));
+    ta.value='还有什么？';button('发送').click();await wait(()=>!dispose.busy());
+    assert.doesNotMatch(JSON.stringify(requests[1].body),/周原送给|base64/);
+    const saved=await getDiscussion(d.id);
+    assert.equal(saved.messages[0].images[0].data,picture.data);
+    assert.equal(saved.messages[1].references.length,1);
+    assert.doesNotMatch(JSON.stringify(chatMessages(saved)),/周原送给|base64/);
+    assert.equal((await db.get('stories','story-qa')).cards.length,0);
+    root.querySelector('.mx-thumb button').click();button('再次附上').click();
+    await wait(()=>root.querySelector('.mx-remove'));root.querySelector('.mx-remove').click();
+    await wait(()=>!root.querySelector('.mx-remove'));
+  } finally {dispose();}
+});
+
+test('发图请求被拒时保留问题、图和已拆附件，重试成功后清空待发区',async()=>{
+  await seedStory();
+  const d=newDiscussion('story-qa','发图');
+  d.pendingImages=[picture];d.pendingAttachments=[{id:'a',kind:'text',size:10,name:'ref.md',sections:[{name:'正文',text:'这是参考',selected:true}]}];await saveDiscussion(d);
+  const dispose=await discussion.render(root,{id:d.id}),normal=globalThis.fetch;
+  try {
+    globalThis.fetch=async()=>new Response('bad image',{status:400});
+    const ta=root.querySelector('textarea');ta.value='图里有什么？';
+    button('发送').click();await wait(()=>!dispose.busy());
+    const saved=await getDiscussion(d.id);
+    assert.equal(saved.messages.length,0);assert.equal(ta.value,'图里有什么？');
+    assert.equal(saved.pendingAttachments[0].name,'ref.md');assert.equal(saved.pendingImages[0].data,picture.data);assert.ok(root.querySelector('.mx-remove'));
+    globalThis.fetch=normal;button('发送').click();await wait(()=>!dispose.busy());
+    assert.equal((await getDiscussion(d.id)).pendingImages.length,0);
+    assert.equal(requests[0].body.messages.at(-1).content[1].image_url.url,picture.data);
+  } finally {globalThis.fetch=normal;dispose();}
+});
+
+test('视觉输入在三种接口中编码正确，连续用户消息保序，拒绝外链和超限图片',async()=>{
+  const messages=[{role:'user',content:'先看'},{role:'user',content:'这两张',images:[picture,picture]}];
+  assert.throws(()=>tidyMessages([{role:'user',content:'x',images:[{data:'https://fake.example/'}]}]),/图片/);
+  assert.throws(()=>tidyMessages([{role:'user',content:'x',images:Array(5).fill(picture)}]),/图片/);
+  for (const format of ['openai','anthropic','gemini']) {
+    const c={...await db.get('connections','qa-conn'),format};
+    let body;
+    globalThis.fetch=async(url,init)=>{
+      body=JSON.parse(init.body);
+      return Response.json({choices:[{message:{content:'收到'}}],content:[{type:'text',text:'收到'}],candidates:[{content:{parts:[{text:'收到'}]}}]});
+    };
+    assert.equal((await streamChat(c,{messages,system:'测试'})).text,'收到');
+    const parts=format==='gemini'?body.contents[0].parts:body.messages.at(-1).content;
+    assert.deepEqual(parts.slice(0,3).map(p=>p.text),['先看','\n\n','这两张']);
+    assert.equal(parts.length,5);
+    if(format==='gemini') assert.deepEqual(parts[3],{inlineData:{mimeType:'image/jpeg',data:'/9j/AA=='}});
+    else if(format==='anthropic') assert.deepEqual(parts[3].source,{type:'base64',media_type:'image/jpeg',data:'/9j/AA=='});
+    else assert.equal(parts[3].image_url.url,picture.data);
+  }
+});
+
+test('图片压缩限制长边并丢弃原图，尺寸异常也释放临时地址',async()=>{
+  const proto=window.HTMLCanvasElement.prototype;
+  const old=[globalThis.Image,proto.getContext,proto.toDataURL,URL.createObjectURL,URL.revokeObjectURL];
+  let released=0,drawn=[],size=3200;
+  try{
+    URL.createObjectURL=()=>'blob:test';URL.revokeObjectURL=()=>released++;
+    globalThis.Image=class {set src(v){this.naturalWidth=size;this.naturalHeight=1600;this.onload();}};
+    proto.getContext=()=>({fillRect(){},drawImage(img,x,y,w,h){drawn.push([w,h]);}});
+    proto.toDataURL=()=>picture.data;
+    assert.ok(validPhoto(await compressPhoto({type:'image/png',size:2000})));
+    assert.deepEqual(drawn,[[1600,800]]);
+    size=0;await assert.rejects(compressPhoto({type:'image/png',size:1}),/尺寸/);
+    assert.equal(released,2);
+    await assert.rejects(compressPhoto({type:'image/svg+xml',size:1}),/照片/);
+  } finally {[globalThis.Image,proto.getContext,proto.toDataURL,URL.createObjectURL,URL.revokeObjectURL]=old;}
+});
+
+test('资料库自动查询从当前档案找依据，未勾选故事与失效记录不会被带入',async()=>{
+  const {n,source}=await visitorFixture();
+  n.checkpoint.schema=1;
+  n.checkpoint.records=['船票属于旧主人','船票已转赠'].map((event,i)=>({
+    event,order:i,type:'item',column:'items',sourceFrom:1,sourceTo:1,invalidatedAt:i?null:1
+  }));
+  await db.put('nodes',n);
+  const d=newDiscussion('story-qa','核对船票');await saveDiscussion(d);
+  await refs.saveScope(d.id,{...await refs.getScope(d.id),stories:[source.id],auto:true});
+  const dispose=await discussion.render(root,{id:d.id});
+  try {
+    assert.ok(button('资料库 · 自动'));
+    root.querySelector('textarea').value='船票';button('发送').click();await wait(()=>!dispose.busy());
+    const material=requests[0].body.messages[0].content;
+    assert.match(material,/前情档案 · 第 1 章\n船票已转赠/);
+    assert.doesNotMatch(material,/船票属于旧主人|银色风车/);
+    assert.deepEqual((await refs.getScope('another-discussion')).stories,[]);
+  } finally {dispose();}
+});
+
+test('客串更新后可从同一角色页删除本局卡，来源不受影响',async()=>{
+  const {host,snap,opts}=await visitorFixture();
+  await guests.saveGuest(host.id,snap,opts);
+  const view=await import('../js/views/chars.js');
+  const dispose=await view.render(root,{id:host.id});
+  try {
+    button('更新客串').click();await wait(()=>button('确认更新')?.disabled===false);
+    button('确认更新').click();await wait(()=>!button('确认更新'));
+    button('编辑',root.querySelector('.npc-card[data-name=小周]')).click();
+    button('删除').click();
+    await wait(()=>!root.querySelector('.npc-card[data-name=小周]'));
+    assert.equal((await db.get('stories',host.id)).cards.length,0);
+    assert.equal((await db.get('stories','other')).cards[0].name,'周原');
+  } finally {dispose();}
+});

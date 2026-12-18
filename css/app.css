@@ -588,3 +588,18 @@ button { background: transparent; }
 .pocket .pk-query {border-bottom:1px solid var(--pk-rule);padding-bottom:11px}
 .pocket .pk-line {font:17px/1.9 "Songti SC",serif}
 @media (prefers-color-scheme:dark){.pocket{--pk-ink:#ede6dd;--pk-paper:#352f33;--pk-sand:#493c36;--pk-gold:#d9b48a;--pk-bg:#252328;--pk-rule:#514949}}
+
+/* 讨论引用、图片和客串预览 */
+.mx-choice { display:flex; flex:1; gap:10px; align-items:flex-start; padding:9px 0; font-size:14px; line-height:1.55; overflow-wrap:anywhere; min-width:0; }
+.mx-choice input[type=checkbox] { flex:none; width:18px; height:18px; margin:2px 0 0; }
+.mx-tray { width:100%; min-width:0; }
+.mx-tray>div,.mx-images { display:flex; gap:8px; overflow-x:auto; padding:4px 0; }
+.mx-tray .chip { max-width:72vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:none; }
+.mx-receipt { font-size:13px; margin-top:10px; overflow-wrap:anywhere; }
+.mx-receipt summary { cursor:pointer; }
+.mx-thumb { position:relative; flex:none; }
+.mx-thumb img { width:74px; height:74px; border-radius:10px; object-fit:cover; display:block; }
+.mx-thumb button { background:transparent; border:0; padding:0; display:block; }
+.mx-thumb button.mx-remove { position:absolute; top:0; right:0; background:#262322db; color:white; font-size:16px; border-radius:50%; width:26px; height:26px; }
+.mx-preview { width:100%; height:auto; display:block; margin-bottom:12px; }
+.mx-receipt .raw,.sheet .raw { white-space:pre-wrap; overflow-wrap:anywhere; }
