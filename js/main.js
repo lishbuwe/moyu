@@ -4,6 +4,7 @@ import { ensurePersist } from './db.js';
 import { loadPrefs } from './state.js';
 import { toast } from './util.js';
 import * as library from './views/library.js';
+import * as phone from './views/phone.js';
 import * as play from './views/play.js';
 import * as settings from './views/settings.js';
 import * as storyPage from './views/story.js';
@@ -53,6 +54,7 @@ async function route() {
   let mod = library;
   const params = {};
   if (name === 'play' && arg) { mod = play; params.id = decodeURIComponent(arg); }
+  else if (name === 'phone' && arg) { mod=phone; params.id=decodeURIComponent(arg); }
   else if (name === 'discuss') { mod = discussPage; params.id = arg ? decodeURIComponent(arg) : ''; }
   else if (name === 'settings') { mod = settings; params.section = arg || ''; }
   else if (name === 'memory' && arg) { mod = memoryPage; params.id = decodeURIComponent(arg); }
@@ -61,7 +63,7 @@ async function route() {
   else if (name === 'story' && arg && arg2 === 'cards') { location.replace('#/chars/' + arg); return; }
   else if (name === 'story' && arg) { mod = storyPage; params.id = decodeURIComponent(arg); params.tab = arg2 || 'setting'; }
   // 进了哪个故事，底部的“游玩 / 角色 / 番外”就指向哪个故事
-  if (params.id && ['play', 'chars', 'extra', 'memory', 'story'].includes(name)) setCurrentStory(params.id);
+  if (params.id && ['phone','play', 'chars', 'extra', 'memory', 'story'].includes(name)) setCurrentStory(params.id);
 
   // 同一页又跳一次（比如刷新自己）：正在生成就别重来
   if (current && current.key === key && needsPage(current)) { current.api?.show?.(); return; }
@@ -114,7 +116,7 @@ const TABS = [
   { key: 'discuss', icon: '💬', label: '讨论', to: () => 'discuss' },
   { key: 'settings', icon: '⚙️', label: '设置', to: () => 'settings' },
 ];
-const TAB_OF = { '': 'home', play: 'play', memory: 'play', story: 'play', chars: 'chars', extra: 'extra', discuss: 'discuss', settings: 'settings' };
+const TAB_OF = { '': 'home', play: 'play', phone: 'play', memory: 'play', story: 'play', chars: 'chars', extra: 'extra', discuss: 'discuss', settings: 'settings' };
 function tabBar(routeName) {
   const active = TAB_OF[routeName || ''] || '';
   const cur = getCurrentStory();

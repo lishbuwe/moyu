@@ -97,7 +97,7 @@ export async function render(root) {
           { key: 'edit', label: '世界设定与规则' },
           { key: 'duplicate', label: '复制故事并重新开局' },
           { key: 'transcript', label: '导出游玩记录', hint: 'JSON 或纯文本；可选带弹幕、选项、番外' },
-          { key: 'export', label: '备份这个故事', hint: '完整存档，可以传到别的设备或发给朋友再导回墨游（不含密钥）' },
+          { key: 'export', label: '备份这个故事', hint: '含所有分支、手机私信和图片，不含密钥。分享前请检查私人内容' },
           { key: 'del', label: '删除', danger: true },
         ]);
         if (k === 'edit') go(`story/${encodeURIComponent(s.id)}`);

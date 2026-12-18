@@ -204,7 +204,7 @@ export function inputBudgetChars(conn) {
   return Number.isFinite(n) && n >= 6000 && n <= 120000 ? Math.floor(n) : 30000;
 }
 
-export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2, modules = [], extra = '', globalMemo = '', continuationMessages = [], showThought = false } = {}) {
+export function buildContext(story, path, { phone = '', budgetChars = 60000, keepRawLast = 2, modules = [], extra = '', globalMemo = '', continuationMessages = [], showThought = false } = {}) {
   const lean = story.memoryMode !== 'full';
   let { sentCards, present, sentModules } = selectExtras(story, path, modules, extra);
   const cp = latestCheckpoint(path);
@@ -245,6 +245,7 @@ export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2
   let cachePrefix = parts.map((p) => p.text).join('\n\n');
   for (const m of sentModules) add(`规则模块 · ${m.name}${m.mode === 'manual' ? '（情境）' : m.mode === 'keyword' ? '（关键词）' : ''}`, `【规则模块·${m.name}】\n${m.text.trim()}`, 'module');
   for (const c of sentCards.filter((c) => !c.core)) add(`角色卡 · ${c.name}（被提到）`, promptCard(c), 'card');
+  add('手机 · 已同步', phone, 'phone');
   add('玩家输入约定', INPUT_CONVENTION, 'rules');
   add('输出格式', '【输出格式】\n' + formatContract({ showThought, danmu: story.danmu !== false, options: story.options !== false }), 'format');
   if (continuity) add('互动连续性', '【互动连续性】\n初始设定是故事的起点。判断人物现在的态度、距离和措辞时，以本分支中已经发生的互动为依据。较早片段只是前因；可以延续、暂时搁下或在合适时回应。保留仍未挑明的地方，不替人物定性。', 'rules');

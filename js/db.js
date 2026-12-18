@@ -175,6 +175,27 @@ export const db = {
     try { return await run(store, 'readwrite', (os) => os.delete(key)); }
     catch (e) { reportWriteError(e); throw e; }
   },
+  // 剧情、分支和手机在同一事务中复核。生成期间不持有写锁。
+  async phoneUpdate(storyId, edit) {
+    const database=await open();
+    return new Promise((resolve,reject)=>{
+      const tx=database.transaction(['stories','nodes','kv'],'readwrite');
+      const key='phone.v1.'+storyId;
+      const st=tx.objectStore('stories').get(storyId);
+      const ns=tx.objectStore('nodes').index('storyId').getAll(storyId);
+      const kv=tx.objectStore('kv'), read=kv.get(key);
+      let result,failure;
+      read.onsuccess=()=>{
+        try {
+          if(!st.result) throw Error('故事已删除');
+          result=edit(st.result,ns.result,read.result);
+          kv.put(result,key);
+        } catch(e){failure=e;tx.abort();}
+      };
+      tx.oncomplete=()=>resolve(result);
+      tx.onabort=()=>reject(failure || tx.error || Error('手机保存失败'));
+    });
+  },
   async delStory(storyId) {
     const nodes = await db.byStory(storyId);
     await run('nodes', 'readwrite', (os) => { for (const n of nodes) os.delete(n.id); });
@@ -182,6 +203,8 @@ export const db = {
     if (extras.length) await run('extras', 'readwrite', (os) => { for (const x of extras) os.delete(x.id); });
     const story=await db.get('stories',storyId);
     for(const c of story?.cards||[]) if(c.guest) await db.del('kv','guest.read.'+JSON.stringify([storyId,c.id]));
+    await db.del('kv','phone.v1.'+storyId);
+    await db.del('kv','phone.conn.'+storyId);
     await db.del('kv','evidence.v1.'+storyId);
     await db.del('kv', 'extraEvidence.' + storyId);
     await db.del('stories', storyId);
@@ -248,6 +271,10 @@ function backupExtras(extras) {
   return extras.map((x) => ({ ...x, versions: backupNodes(x.versions || []) }));
 }
 
+async function phoneSaves(stories) {
+  const rows=await Promise.all(stories.map(s=>db.kvGet('phone.v1.'+s.id,null)));
+  return rows.filter(Boolean);
+}
 export async function exportAll({ includeKeys = false } = {}) {
   const [stories, nodes, extras, connections, defaultRules, prefs, modules, fwTemplates, fwBase, globalMemo, packs] = await Promise.all([
     db.all('stories'), db.all('nodes'), db.all('extras'), db.all('connections'),
@@ -255,11 +282,11 @@ export async function exportAll({ includeKeys = false } = {}) {
     db.kvGet('modules', null), db.kvGet('fwTemplates', null), db.kvGet('fwBase', null), db.kvGet('globalMemo', null),
     db.kvGet('packs', null),
   ]);
-  let discussions = [];
-  try { discussions = await (await import('./discuss.js')).exportDiscussions(); } catch {}
+  const discussions = await (await import('./discuss.js')).exportDiscussions();
   return {
     app: 'moyu', schema: SCHEMA, exportedAt: Date.now(),
     stories, nodes: backupNodes(nodes), extras: backupExtras(extras), modules, packs, fwTemplates, fwBase, globalMemo, discussions,
+    phones: await phoneSaves(stories),
     researchTopics: await db.kvGet("research.topics.v1", []),
     connections: connections.map((c) => (includeKeys ? c : { ...c, apiKey: '' })),
     defaultRules, prefs,
@@ -285,7 +312,7 @@ export async function exportStory(storyId) {
     }
     return { ...config, baseUrl, apiKey: '' };
   });
-  return { app: 'moyu', schema: SCHEMA, exportedAt: Date.now(), stories: [story], nodes: backupNodes(nodes), extras: backupExtras(extras), connections };
+  return { app: 'moyu', schema: SCHEMA, exportedAt: Date.now(), stories: [story], phones: await phoneSaves([story]), nodes: backupNodes(nodes), extras: backupExtras(extras), connections };
 }
 
 /** 导入：同 id 的故事会被覆盖；连接只补充不存在的（不覆盖本机已有密钥） */
@@ -293,15 +320,50 @@ export async function importData(data) {
   if (!data || (data.app !== 'moyu' && data.app !== 'yl2c')) throw new Error('这不是墨游的备份文件');
   if ((data.schema || 1) > SCHEMA) throw new Error('这个备份来自更新版本的墨游，请先更新');
   const stories = Array.isArray(data.stories) ? data.stories.filter(Boolean) : [];
-  const nodes = Array.isArray(data.nodes) ? data.nodes.filter(Boolean) : [];
-  for (const s of stories) {
-    const old = await db.byStory(s.id);
-    if (old.length) await run('nodes', 'readwrite', (os) => { for (const n of old) os.delete(n.id); });
+  const phones=Array.isArray(data.phones)?data.phones:[];
+  for (const phone of phones) {
+    if(!phone || !Number.isSafeInteger(phone.rev) || !phone.read || !phone.counts || !stories.some(s=>s.id===phone.storyId) || phone.v!==1 ||
+      !['contacts','groups','accounts','events','links'].every(k=>Array.isArray(phone[k])&&phone[k].every(r=>r&&typeof r.id==='string')))
+      throw Error('手机备份不完整，未导入');
   }
-  if (stories.length) await db.putMany('stories', stories);
-  if (nodes.length) await db.putMany('nodes', nodes);
+  const nodes = Array.isArray(data.nodes) ? data.nodes.filter(Boolean) : [];
   const extras = Array.isArray(data.extras) ? data.extras.filter(Boolean) : [];
-  if (extras.length) await db.putMany('extras', extras);
+  // 正文树、故事、手机和番外同事务写入，空间不足时不会只删掉旧章节。
+  // 旧存档没有 phones 字段时保留本机手机，仍按正文分支过滤。
+  if(stories.length||nodes.length||extras.length) {
+    const database=await open();
+    await new Promise((resolve,reject)=>{
+      const tx=database.transaction(['stories','nodes','kv','extras'],'readwrite');
+      const ns=tx.objectStore('nodes'),kv=tx.objectStore('kv');
+      let pending=stories.length,failure;
+      const abort=e=>{failure=e;tx.abort();};
+      function restore(){
+        try{
+          for (const s of stories) {
+            tx.objectStore('stories').put(s);
+            const phone=phones.find(p=>p.storyId===s.id);
+            if (phone) kv.put(phone,'phone.v1.'+s.id);
+            else if(Array.isArray(data.phones)) kv.delete('phone.v1.'+s.id);
+          }
+          for(const n of nodes) ns.put(n);
+          for(const x of extras) tx.objectStore('extras').put(x);
+        }catch(e){abort(e);}
+      }
+      tx.oncomplete=()=>resolve();
+      tx.onabort=()=>reject(failure||tx.error||Error('恢复失败'));
+      if(!pending)restore();
+      try{
+        for(const story of stories){
+          if(!story.id)throw Error('备份缺少故事编号');
+          const old=ns.index('storyId').getAllKeys(story.id);
+          old.onsuccess=()=>{
+            for(const key of old.result)ns.delete(key);
+            if(--pending===0)restore();
+          };
+        }
+      }catch(e){abort(e);}
+    });
+  }
   // 模块和番外模板：本机还没有的时候才用备份里的（不覆盖本机已经改过的）
   if (Array.isArray(data.modules) && !(await db.kvGet('modules', null))) {
     await db.kvSet('modules', data.modules);

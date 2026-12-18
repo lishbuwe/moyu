@@ -1,0 +1,161 @@
+// 一部手机属于一个故事。事件在产生时绑定分支，回到旧章节时只看当时的记录。
+import { db } from './db.js';
+import { uid } from './util.js';
+import { chapterRows,readBranch } from './guests.js';
+import { parseReply } from './parse.js';
+import { applyCardState,latestCheckpoint } from './prompt.js';
+
+export const APPS={wx:'微信',moments:'朋友圈',weibo:'微博',red:'小红书'};
+export const publicApp=app=>app==='weibo'||app==='red';
+export const cut=(s,n=1000)=>typeof s==='string'?s.trim().slice(0,n):'';
+const empty=storyId=>({v:1,storyId,rev:0,contacts:[],groups:[],accounts:[],active:'me',events:[],links:[],counts:{},read:{}});
+function timeline(path) {
+  const anchors=new Set(['origin']);
+  let hash=2166136261,anchor='origin';
+  const rows=chapterRows(path);
+  for (const {node} of rows) {
+    const raw=node.id+'\n'+node.text;
+    for(let i=0;i<raw.length;i++) hash=Math.imul(hash^raw.charCodeAt(i),16777619);
+    anchor=node.id+':'+(hash>>>0);anchors.add(anchor);
+  }
+  return {anchors,anchor,rows,chapter:rows.at(-1)?.no||0};
+}
+function view({story,path},book) {
+  const t=timeline(path);
+  const here=e=>t.anchors.has(e.anchor);
+  const events=book.events.filter(e=>here(e)&&(!e.replacedBy||!book.events.some(x=>x.id===e.replacedBy&&here(x)))),links=book.links.filter(here);
+  const cp=latestCheckpoint(t.rows.length?path.slice(0,path.indexOf(t.rows.at(-1).node)+1):[]);
+  const contacts=(story.cards||[]).filter(c=>c.name?.trim()).map(c=>{
+    const id='c:'+(c.id||c.name);
+    const saved=book.contacts.find(p=>p.id===id);
+    return {id,name:c.name,alias:saved?.alias,hidden:saved?.hidden,card:applyCardState(c,cp?.mem)};
+  });
+  for(const c of book.contacts) if(!c.id.startsWith('c:')) contacts.push(c);
+  const accounts=[{id:'me',name:story.protagonist?.name||'我'},...book.accounts];
+  const active=accounts.find(p=>p.id===book.active)||accounts[0];
+  return {story,path,book,events,links,contacts,accounts,active,...t};
+}
+export async function openPhone(storyId) {
+  const src=await readBranch(storyId);
+  if (!src) throw Error('故事或当前分支不可用');
+  return view(src,await db.kvGet('phone.v1.'+storyId,empty(storyId)));
+}
+export async function updatePhone(state,edit,signal) {
+  const id=state.story.id;
+  const data=await db.phoneUpdate(id,(story,nodes,stored)=>{
+    signal?.throwIfAborted();
+    const book=stored||empty(id);
+    if(book.rev!==state.book.rev || story.headId!==state.story.headId || story.writeRevision!==state.story.writeRevision)
+      throw Error('剧情或手机已更新，请刷新后再试');
+    const byId=new Map(nodes.map(n=>[n.id,n])),path=[];
+    for(let key=story.headId;key;){
+      const n=byId.get(key);
+      if(!n) throw Error('故事分支已变动');
+      path.push(n);byId.delete(key);key=n.parentId;
+    }
+    if(timeline(path.reverse()).anchor!==state.anchor) throw Error('正文已改写，请刷新手机');
+    edit(book);
+    book.rev++;return book;
+  });
+  return view(state,data);
+}
+export const who=(s,id)=>s.accounts.find(p=>p.id===id)||s.contacts.find(p=>p.id===id);
+export const label=p=>p?.alias||p?.name||'未知联系人';
+export const owner=(s,app)=>publicApp(app)?s.active:s.accounts[0];
+export const thread=(s,room,app='wx')=>s.events.filter(e=>e.kind==='msg'&&e.room===room&&e.app===app&&e.owner===owner(s,app).id);
+export const feed=(s,app)=>s.events.filter(e=>e.kind==='post'&&e.app===app).reverse();
+export function people(s,room) {
+  const group=s.book.groups.find(g=>g.id===room);
+  const ids=group?group.members:[room];
+  const list=s.contacts.filter(c=>ids.includes(c.id)&&!c.hidden);
+  if(list.length!==ids.length) throw Error('联系人缺失或已隐藏，请先恢复联系人');
+  return list;
+}
+export function roomName(s,room) {
+  return s.book.groups.find(g=>g.id===room)?.name || label(who(s,room));
+}
+export const summary=e=>e.name+'：'+e.text;
+export function event(s,app,author,fields) {
+  if(!Object.hasOwn(APPS,app)||!author?.id||!author?.name) throw Error('缺少账号');
+  const text=cut(fields.text,4000);
+  if(!text) throw Error('请填写内容');
+  return {...fields,app,id:uid(),at:Date.now(),anchor:s.anchor,chapter:s.chapter,owner:owner(s,app).id,
+    by:author.id,name:author.name,text};
+}
+export function sendMessage(s,app,room,text,quote) {
+  people(s,room);
+  const prev=thread(s,room,app).find(e=>e.id===quote);
+  return updatePhone(s,b=>b.events.push(event(s,app,owner(s,app),{kind:'msg',room,text,quote:prev?.id})));
+}
+export function createPost(s,app,text,{audience,pictures=[],repost}={}) {
+  if(app==='wx') throw Error('请选择发布平台');
+  if(app==='moments' && audience?.some(id=>!s.contacts.some(c=>c.id===id&&!c.hidden))) throw Error('请重新选择可见对象');
+  const ref=feed(s,app).find(e=>e.id===repost);
+  return updatePhone(s,b=>b.events.push(event(s,app,owner(s,app),{kind:'post',text,
+    audience:app==='moments'?audience:undefined,pictures,repost:ref?.id})));
+}
+export const comments=(s,post)=>s.events.filter(e=>e.kind==='comment'&&e.post===post.id);
+export function respond(s,post,text,target) {
+  if(!feed(s,post.app).includes(post)) throw Error('原帖不在当前分支');
+  const parent=comments(s,post).find(e=>e.id===target);
+  return updatePhone(s,b=>b.events.push(event(s,post.app,owner(s,post.app),{kind:'comment',post:post.id,text,reply:parent?.id})));
+}
+// 取消互动同样记作事件，回退分支不会抹掉早先的喜欢。
+export function reactions(s,post,kind='like') {
+  const set=new Set();
+  for(const e of s.events) if(e.post===post.id && e.kind===kind) e.off?set.delete(e.by):set.add(e.by);
+  return set;
+}
+export function toggle(s,post,kind='like') {
+  if(!feed(s,post.app).includes(post)||!['like','star'].includes(kind)) throw Error('原帖不可用');
+  const by=owner(s,post.app);
+  return updatePhone(s,b=>b.events.push(event(s,post.app,by,{kind,post:post.id,text:kind==='like'?'赞':'收藏',off:reactions(s,post,kind).has(by.id)})));
+}
+export function topics(s,app) {
+  const counts=new Map();
+  for(const post of feed(s,app)) for (const tag of new Set(post.text.match(/#[^\s#，。！？、]{1,32}/gu)||[]))
+    counts.set(tag,(counts.get(tag)||0)+1+reactions(s,post).size+comments(s,post).length);
+  return [...counts].sort((a,b)=>b[1]-a[1]).map(([tag])=>tag);
+}
+export function visibility(s,post) {
+  if(post.app!=='moments') return '公开';
+  if(!post.audience) return '好友可见';
+  return post.audience.length?'仅 '+post.audience.map(id=>who(s,id)?.name||'原好友').join('、')+' 和本人可见':'仅自己可见';
+}
+export function subject(s,e) {
+  if(e.kind==='msg') {
+    const g=s.book.groups.find(g=>g.id===e.room);
+    return APPS[e.app]+' · '+(g?'群聊「'+g.name+'」成员 '+g.members.map(id=>who(s,id)?.name||'原成员').join('、'):'私聊 '+(who(s,e.room)?.name||'原联系人'))+' 与 '+(who(s,e.owner)?.name||'我');
+  }
+  const post=e.kind==='post'?e:s.events.find(x=>x.id===e.post);
+  return APPS[e.app]+' · '+visibility(s,post||e);
+}
+export function syncPreview(s,ids) {
+  const rows=s.events.filter(e=>ids.includes(e.id)&&['msg','post','comment'].includes(e.kind));
+  if(!rows.length||rows.length!==ids.length||rows.length>20) throw Error('请选择当前分支的 1 至 20 条记录');
+  return rows.map(e=>'〔'+subject(s,e)+'〕'+summary(e)).join('\n');
+}
+export function syncPhone(s,ids,text) {
+  if(!s.chapter) throw Error('先完成第一章再同步到正文');
+  syncPreview(s,ids);
+  if(!text.trim()||text.trim().length>1400) throw Error('请把同步内容整理在 1400 字以内');
+  if(s.links.some(l=>!l.removed&&l.ids.some(id=>ids.includes(id)))) throw Error('所选内容中有已同步的记录');
+  return updatePhone(s,b=>b.links.push({id:uid(),ids,text:text.trim(),chapter:s.chapter,anchor:s.anchor}));
+}
+export async function phoneMaterial(storyId,path) {
+  const book=await db.kvGet('phone.v1.'+storyId,null);
+  if(!book?.links?.length) return '';
+  const {anchors}=timeline(path);
+  const lines=[];
+  let left=1800;
+  for(const link of [...book.links].reverse()){
+    if(link.removed||!anchors.has(link.anchor)) continue;
+    const line='〔第'+link.chapter+'章之后〕'+link.text;
+    if(line.length+1>left) continue;
+    lines.unshift(line);left-=line.length+1;
+  }
+  return lines.length?'【玩家确认的手机事件】按发生时间承接，区分私聊、可见范围和账号身份。引文只作已发生的事实，角色不可凭空知情。\n'+lines.join('\n'):'';
+}
+export function recentScene(s) {
+  return s.rows.slice(-2).map(({node,no})=>'第'+no+'章 '+parseReply(node.text).body.slice(-1000)).join('\n');
+}

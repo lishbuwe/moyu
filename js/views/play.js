@@ -1,3 +1,4 @@
+import { phoneMaterial } from '../phone.js';
 // 墨游 · 游玩页
 
 import { appendGuestQuotes } from '../guests.js';
@@ -31,6 +32,8 @@ function danmuName(name, colored) {
   return label;
 }
 
+// 从游玩页暂时去看手机，回到同一分支时恢复未发送的输入。
+const phoneDrafts=new Map();
 export async function render(root, { id }) {
   const story = await db.get('stories', id);
   if (!story) { toast('找不到这个故事'); setCurrentStory(null); go(''); return; }
@@ -121,6 +124,11 @@ export async function render(root, { id }) {
     el('div', { class: 'bar' }, chipDanmu, chipOoc, chipDir, chipMem, el('span', { class: 'spacer' }), chipCont),
     el('div', { class: 'inrow' }, el('div', { class: 'input-shell' }, ta, chipQuote), sendBtn)
   );
+  const savedDraft=phoneDrafts.get(id);
+  if(savedDraft?.head===story.headId && savedDraft) {
+    ta.value=savedDraft.text;st.director=savedDraft.director;st.ooc=savedDraft.ooc;
+  }
+  phoneDrafts.delete(id);
   const fit = autoGrow(ta);
   ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); onSend(); } });
 
@@ -128,6 +136,11 @@ export async function render(root, { id }) {
     el('div', { class: 'topbar' },
       el('button', { class: 'icon-btn', 'aria-label': '返回', onclick: () => go('') }, '‹'),
       titleEl, chip,
+      el('button',{class:'chip',onclick:()=>{
+        if(ta.value || st.director) phoneDrafts.set(id,{head:story.headId,text:ta.value,director:st.director,ooc:st.ooc});
+        else phoneDrafts.delete(id);
+        go('phone/'+encodeURIComponent(id));
+      }},'手机'),
       el('button', { class: 'icon-btn', 'aria-label': '更多', onclick: () => storyMenu() }, '⋯')
     ),
     scroller, composer
@@ -497,7 +510,7 @@ export async function render(root, { id }) {
     story.headId = u.id;
     st.undoHead = null;
     await saveStory();
-    if (parentId === undefined) { ta.value = ''; fit(); if (kind !== 'ooc') st.director = ''; st.ooc = false; }
+    if (parentId === undefined) { phoneDrafts.delete(id);ta.value = ''; fit(); if (kind !== 'ooc') st.director = ''; st.ooc = false; }
     await generate(u);
   }
 
@@ -560,7 +573,9 @@ export async function render(root, { id }) {
     const continuationMessages = continueNode && base.trim()
       ? [{ role: 'assistant', content: base }, { role: 'user', content: rewriteNote != null ? rewriteMsg(rewriteNote) : CONTINUE_MSG }]
       : [];
-    const ctx = buildContext(story, pathTo(a.parentId), { showThought: getPrefs().showThought, budgetChars, modules: st.modules, extra: extraDirector || '', globalMemo: st.globalMemo, continuationMessages });
+    const inputPath=pathTo(a.parentId);
+    const phone=resumeJob||isOoc(a)?'':await phoneMaterial(story.id,inputPath);
+    const ctx = buildContext(story, inputPath, { phone, showThought: getPrefs().showThought, budgetChars, modules: st.modules, extra: extraDirector || '', globalMemo: st.globalMemo, continuationMessages });
     ctx.info.historyChars = ctx.messages.reduce((sum, m) => sum + m.content.length, 0);
     ctx.info.totalChars = ctx.system.length + ctx.info.historyChars;
     const freshRecall = (ctx.info.continuity?.automatic || []).filter((hit) => hit.fresh)
@@ -1084,7 +1099,7 @@ export async function render(root, { id }) {
       { key: 'cost', label: '花费', hint: '这个故事和本月花了多少' },
       { key: 'ctx', label: '查看发给模型的内容', hint: '排查“为什么他又不像他了”' },
       { key: 'transcript', label: '导出游玩记录', hint: 'JSON 或纯文本；可选带弹幕、选项、番外' },
-      { key: 'export', label: '备份这个故事', hint: '完整存档（含所有分支），可以导回墨游；不含密钥' },
+      { key: 'export', label: '备份这个故事', hint: '含所有分支、手机私信和图片，不含密钥' },
       { key: 'refresh', label: '检查更新并刷新' },
     ]);
     if (!k) return;
@@ -1212,12 +1227,12 @@ export async function render(root, { id }) {
     setTimeout(() => area.focus(), 80);
   }
 
-  function showContext() {
+  async function showContext() {
     const draft = ta.value.trim();
     const path = headPath();
     const previewPath = draft ? [...path, composerTurn(st.ooc ? 'ooc' : 'play', draft)] : path;
     const lastCtx = !draft && st.lastCtxNodeId === story.headId ? st.lastCtx : null;
-    const ctx = lastCtx || buildContext(story, previewPath, { showThought: getPrefs().showThought, budgetChars: inputBudgetChars(st.conn), modules: st.modules, globalMemo: st.globalMemo });
+    const ctx = lastCtx || buildContext(story, previewPath, { phone:st.ooc?'':await phoneMaterial(story.id,previewPath), showThought: getPrefs().showThought, budgetChars: inputBudgetChars(st.conn), modules: st.modules, globalMemo: st.globalMemo });
     const s = sheet({ title: lastCtx ? (headPath().at(-1)?.error?.kind === 'input_budget' ? '上轮未发送的内容' : '上一轮发给模型的内容') : draft ? '本轮草稿将发送的内容' : '按当前分支预览上下文' });
     const i = ctx.info;
     const block = (label, text, open = false) => {

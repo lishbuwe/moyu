@@ -1,3 +1,4 @@
+import { cloudPanel } from '../cloud.js';
 import {readingColorsEditor} from '../reading-colors.js';
 // 墨游 · 设置：连接、默认规则、阅读、备份
 
@@ -274,17 +275,18 @@ export async function render(root, { section }) {
             if (!f) return;
             let data;
             try { data = JSON.parse(f.text); } catch { toast('文件格式不对'); return; }
-            if (!confirm('导入后，同一个故事会被备份里的版本覆盖。继续？')) return;
+            if (!confirm('导入后，相同编号的故事和手机会被覆盖，旧版备份没有手机字段时保留本机手机。继续？')) return;
             try {
               const r = await importData(data);
               toast(`已导入 ${r.stories} 个故事${r.connections ? `、${r.connections} 个连接（需要重新填密钥）` : ''}` + (r.discussionsError ? '。讨论记录未能导入：'+r.discussionsError : ''), r.discussionsError ? 6000 : 2500);
               draw();
             } catch (e) { toast('导入失败：' + e.message, 4000); }
           },
-        }, '导入备份')
+        }, '导入备份'),
+        el('button',{class:'btn small',onclick:cloudPanel},'加密与云备份')
       ),
       el('div', { class: 'hint' },
-        '导出的文件不含 API 密钥，可以放心传到别的设备或发给朋友。',
+        '全部备份含讨论、手机记录与图片。转交他人前请检查私人内容。',
         el('br'), [used, info.persisted === true ? '已开启持久存储' : info.persisted === false ? '系统未允许持久存储，记得常备份' : ''].filter(Boolean).join(' · '))
     ));
 
