@@ -563,3 +563,28 @@ button { background: transparent; }
 
 .view-host:not(.parked):has(.task-sheet) { position: relative; }
 .view-host .task-sheet { position: absolute; inset: 0; height: auto; }
+
+/* 角色的手机 */
+.pocket { --pk-ink:#302922; --pk-gold:#855f39; --pk-paper:#fffdfa; --pk-bg:#f1ede6; --pk-sand:#eee2d3; --pk-rule:#e9e2d9; color:var(--pk-ink);background:var(--pk-bg); font:15px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; border:1px solid var(--pk-rule);border-radius:23px;overflow:hidden;text-align:left; text-indent:0; overflow-wrap:anywhere; margin:16px auto;max-width:460px; }
+.pocket header {display:flex;justify-content:space-between;gap:12px;color:#fffaf0;background:linear-gradient(120deg,#352f34,#685146);padding:20px 18px;align-items:center}
+.pocket header span:first-child {font-size:11px;letter-spacing:.17em;color:#e1cbb3}
+.pocket header span:last-child {font:600 18px/1.5 "Songti SC",serif}
+.pocket button {font:inherit;color:inherit;background:none;cursor:pointer;padding:0;border:0;text-align:left}
+.pocket .pk-body {padding:10px 13px 17px}
+.pocket .pk-group + .pk-group {margin-top:10px}
+.pocket .pk-label {font-size:12px;letter-spacing:.08em;color:var(--pk-gold);padding:5px 6px}
+.pocket .pk-row {display:flex;align-items:center;gap:10px;width:100%;padding:11px 12px;background:var(--pk-paper);border-radius:14px}
+.pocket .pk-row:active {background:var(--pk-sand)}
+.pocket .pk-row + .pk-row {margin-top:4px}
+.pocket .pk-letter {flex:none;width:28px;line-height:28px;text-align:center;border-radius:10px;background:var(--pk-sand);font:italic 17px/28px Georgia,serif;color:var(--pk-gold)}
+.pocket .pk-name {flex:1;min-width:0;font-weight:500}
+.pocket time,.pocket .pk-row>span:last-child {color:var(--pk-gold);font-size:12px}
+.pocket .pk-back {color:var(--pk-gold);min-height:44px;padding:4px 6px}
+.pocket .pk-title {font-size:20px;font-weight:600;padding:6px 6px 0}
+.pocket .pk-detail {display:flex;flex-flow:column;gap:12px;margin:9px 0 0;min-height:210px;padding:12px 6px}
+.pocket .pk-msg {align-self:flex-start;max-width:84%;padding:9px 13px;border-radius:3px 16px 16px;background:var(--pk-paper)}
+.pocket .pk-me {align-self:flex-end;background:var(--pk-sand);border-radius:16px 3px 16px 16px}
+.pocket .pk-msg small {display:block;color:var(--pk-gold);margin-bottom:3px}
+.pocket .pk-query {border-bottom:1px solid var(--pk-rule);padding-bottom:11px}
+.pocket .pk-line {font:17px/1.9 "Songti SC",serif}
+@media (prefers-color-scheme:dark){.pocket{--pk-ink:#ede6dd;--pk-paper:#352f33;--pk-sand:#493c36;--pk-gold:#d9b48a;--pk-bg:#252328;--pk-rule:#514949}}

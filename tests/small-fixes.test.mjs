@@ -136,3 +136,70 @@ test('未决事项一览：最久没动的排前面并标来源章节，不改�
     assert.equal(stored.records.length, 2);
   } finally { dispose(); }
 });
+
+test('记忆页独立开关保存到本机，手动关闭后不会改变现有记忆间隔', async () => {
+  const {story}=await seedStory();
+  await db.put('connections',{id:'recall',name:'旧事筛选',model:'lookup',createdAt:30});
+  story.connectionId='qa-conn';await db.put('stories',story);
+  const dispose=await memoryView.render(root,{id:story.id});
+  try {
+    const picker=root.querySelector('[aria-label="回忆助手连接"]');
+    const toggle=root.querySelector('[aria-label="正文查旧事"]');
+    assert.ok(toggle.disabled);assert.equal(toggle.checked,false);
+    picker.value='recall';picker.dispatchEvent(new Event('change',{bubbles:true}));
+    await wait(()=>!toggle.disabled);
+    toggle.click();await wait(()=>!toggle.disabled);
+    assert.deepEqual(await db.kvGet('evidence.v1.'+story.id),{story:true,extra:false,connection:'recall'});
+    toggle.click();await wait(()=>!toggle.disabled);
+    assert.equal((await db.get('stories',story.id)).memEvery,0);
+  } finally { dispose(); }
+});
+
+test('角色手机使用选择的机主，聊天和未发草稿可独立打开，旧格式回退文本', async () => {
+  const {story}=await seedStory();
+  story.cards=[{name:'陆晨',id:'c01',initial:'成年人，喜欢摄影。'}];
+  await db.put('stories',story);
+  const extras=await import('../js/views/extras.js');
+  const dispose=await extras.render(root,{id:story.id});
+  try {
+    button('✦ 写一篇番外').click();
+    await wait(()=>document.querySelector('option[value="pocket-v1"]'));
+    const form=document.querySelector('option[value="pocket-v1"]').parentElement;
+    form.value='pocket-v1';form.dispatchEvent(new Event('change',{bubbles:true}));
+    const owner=document.querySelector('[aria-label="手机主人"]');
+    owner.value='card-0';owner.dispatchEvent(new Event('change',{bubbles:true}));
+    button('开始写').click();
+    await wait(async()=>(await db.extrasOf(story.id)).length);
+    const [x]=await db.extrasOf(story.id);
+    assert.ok(x.pocket);assert.equal(x.pov,'陆晨');assert.equal(x.scopeUsed,'char');
+  } finally { if (typeof dispose==='function')dispose(); }
+  const {renderPocket}=await import('../js/pocket.js');
+  const ui=renderPocket('【聊天】店主 | 昨天\n店主｜寄出去了。\n我｜多谢。\n【草稿】A | 今天\n<img src=x>','陆晨');
+  root.replaceChildren(ui);
+  ui.querySelector('.pk-row').click();assert.equal(ui.querySelector('.pk-me').textContent,'多谢。');
+  ui.querySelector('.pk-back').click();ui.querySelectorAll('.pk-row')[1].click();
+  assert.match(ui.textContent,/未发送/);assert.equal(ui.querySelector('img'),null);
+  assert.equal(renderPocket('普通原文','陆晨').textContent,'普通原文');
+  assert.equal((await db.byStory(story.id)).length,2);
+});
+
+test('角色手机生成、切换记录、返回与原文查看使用同一份番外，不额外调用模型', async () => {
+  const {story}=await seedStory();
+  const {pocketTemplate}=await import('../js/pocket.js');
+  const {render}=await import('../js/views/extras.js');
+  const extra={id:'private-phone',storyId:story.id,pocket:true,scope:'follow',tplName:pocketTemplate.name,
+    tplText:pocketTemplate.text,tplScope:'char',pov:'陆晨',request:'下雨的晚上',anchorId:'a1',anchorNo:1,recentN:1,
+    connectionId:'qa-conn',pending:true,cur:0,versions:[],length:'mid'};
+  await db.put('extras',extra);
+  responses.push('# 一场雨\n【聊天】阿明 | 21:20\n我｜带伞了吗？\n【草稿】阿明 | 21:22\n我到楼下了。');
+  const dispose=await render(root,{id:story.id,extraId:extra.id});
+  try {
+    await wait(()=>!dispose.busy());
+    assert.equal(root.querySelectorAll('.pk-row').length,2);
+    root.querySelector('.pk-row').click();assert.match(root.textContent,/带伞/);
+    root.querySelector('.pk-back').click();button('原文').click();
+    assert.match(root.textContent,/【草稿】/);
+    assert.equal(requests.length,1);assert.match(JSON.stringify(requests[0].body),/陆晨/);
+    assert.equal((await db.get('stories',story.id)).headId,'a1');
+  } finally {dispose();}
+});

@@ -1,5 +1,6 @@
 // 墨游 · 游玩页
 
+import { enrich, describeEvidence } from '../evidence.js';
 import { db, exportStory } from '../db.js';
 import { thoughtPanel, el, uid, toast, menu, promptText, sheet, saveFile, autoGrow, insertAtCursor, approxTokens } from '../util.js';
 import { resolveConnection, getConnections, connLabel, getPrefs, go, getModules, setCurrentStory, getGlobalMemo, watchStory } from '../state.js';
@@ -587,7 +588,17 @@ export async function render(root, { id }) {
           hint: `已裁剪可选内容，仍超出 ${(ctx.info.totalChars-budgetChars).toLocaleString()} 字（预算 ${budgetChars.toLocaleString()} 字）。占用最多的是${largest.join('、')}。可在故事设定或角色页精简对应内容，或在设置 → 连接中提高输入预算。`,
         });
       }
+      if (!resumeJob && !continueNode && !reuse && !isOoc(a)) {
+        const path = pathTo(a.parentId);
+        const scene = path.findLast(n => n.role === 'assistant' && !isOoc(n) && n.text);
+        const query = [userNode.text, userNode.director, extraDirector, rewriteNote,
+          scene && parseReply(scene.text).body.slice(-200)].filter(Boolean).join(' ');
+        await enrich({ story, ctx, path, query, writer: conn, budget: budgetChars, signal: ctrl.signal })
+          .catch(() => { ctx.info.evidence = { status: '暂不可用，沿用原有资料' }; });
+        if (ctrl.signal.aborted) throw new ApiError('aborted', '已停止');
+      }
       const r = await streamWithRetry(conn, {
+        backgroundRetry: !isOoc(a),
         collectThought: !!getPrefs().showThought, system: ctx.system, cachePrefix: ctx.cachePrefix, messages: ctx.messages, signal: ctrl.signal,
         onCacheCreate: (data) => {
           const n = Number(data.usageMetadata?.totalTokenCount) || 0;
@@ -634,7 +645,7 @@ export async function render(root, { id }) {
       if (pendingRelay) {
         a.status = 'streaming';
         autoResume = err.kind === 'relay_network';
-        a.error = { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成。恢复网络后会自动接回，也可以点“接回后台生成”；完成后 30 分钟内可以取回。' };
+        a.error = { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成。恢复网络后会自动接回，也可以点“接回后台生成”；保留时间取决于转发服务器版本。' };
       } else if (err.kind === 'aborted') {
         a.stopped = hasText;
         a.status = hasText ? 'partial' : 'error';
@@ -1220,6 +1231,7 @@ export async function render(root, { id }) {
         (i.trimmed ? `最早的 ${i.trimmed} 条因为太长没有发送。` : '') +
         (i.memoryMode === 'layered' ? `核心栏带入 ${i.coreIncluded} 条，检索补回关键事实 ${i.coreRecalled} 条。` : '') +
         (i.continuity ? `按场景接续，召回 ${i.retrievalHits.length} 条历史记忆。` : i.memoryMode === 'layered' ? '分层记忆模式。' : '整包档案模式。')),
+      i.evidence ? el('div', { class:'hint', text:describeEvidence(i.evidence) }) : null,
       i.continuity ? el('div', { class: 'card', style: { fontSize: '14px', lineHeight: '1.6' } },
         el('div', { text: '原文章节：' + (i.continuity.kept.join('、') || '无') }),
         i.continuity.excerpts.length ? el('div', { text: '额外引用：第 ' + i.continuity.excerpts.join('、') + ' 章' }) : null,

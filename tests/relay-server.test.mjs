@@ -141,3 +141,34 @@ test('from 范围校验，拒绝重定向和敏感的代理请求头', async (t)
   const rid = await redirect.create();
   const state = await (await redirect.req('/jobs/' + rid)).json(); assert.equal(state.state, 'error');
 });
+
+test('同一后台任务吸收 429 和 503，重放只包含最终结果，成功保留一天', async t => {
+  let now = 100, calls = 0;
+  const {req} = await fixture(t, {now:()=>now, retryBaseMs:2, requestUpstream:async()=>{
+    const stream = new PassThrough();
+    stream.statusCode=[429,503,200][calls++]; stream.headers={};
+    stream.end(calls === 3 ? '正文' : '临时错误');
+    return stream;
+  }});
+  const id=(await (await req('/jobs',{method:'POST',body:JSON.stringify({...payload,backgroundRetry:true})})).json()).id;
+  for(let i=0;i<2;i++) assert.equal(await (await req('/jobs/'+id+'/stream')).text(),'正文');
+  assert.equal(calls,3);
+  now+=23*3600000;assert.equal((await req('/jobs/'+id)).status,200);
+  now+=3600000;assert.equal((await req('/jobs/'+id)).status,404);
+});
+
+test('未开启重试、鉴权失败、超过重试时间的 Retry-After 都不会重发，错误只保留半小时', async t => {
+  let now=100, calls=0;
+  const {req}=await fixture(t,{now:()=>now,requestUpstream:async()=>{
+    const stream=new PassThrough();stream.headers={};
+    stream.statusCode=[503,401,429][calls++];
+    if(calls===3) stream.headers['retry-after']='1800';
+    stream.end('err');return stream;
+  }});
+  for(const backgroundRetry of [false,true,true]){
+    const id=(await (await req('/jobs',{method:'POST',body:JSON.stringify({...payload,backgroundRetry})})).json()).id;
+    assert.equal(await (await req('/jobs/'+id+'/stream')).text(),'err');
+    now+=1800000;assert.equal((await req('/jobs/'+id)).status,404);
+  }
+  assert.equal(calls,3);
+});

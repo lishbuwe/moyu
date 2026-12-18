@@ -122,7 +122,7 @@ export async function render(root, { section }) {
         el('div', { class: 'field' }, el('label', { text: '转发口令' }), relayToken),
         el('div', { class: 'field' }, el('label', { text: '服务器地区' }), relayRegion),
         el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '启用服务器转发'), el('label', { class: 'switch' }, relayOn, el('span'))),
-        el('div', { class: 'hint', text: '切走或关掉网页后，正文仍可在服务器生成；完成后保留 30 分钟。口令不进备份。大陆服务器建议只转发国内可访问的中转站。' }),
+        el('div', { class: 'hint', text: '切走后正文和番外仍可生成。新版转发器遇到临时错误会重试，成功结果最多保留 24 小时，旧版通常为 30 分钟。口令不进备份。大陆服务器建议只转发国内可访问的中转站。' }),
         el('div', { class: 'row' }, relayTest, el('button', { class: 'btn primary', onclick: async () => {
           try { await saveRelay(readRelay()); relayResult.textContent = '已保存。每个连接可以单独开关转发。'; toast('转发设置已保存'); }
           catch (e) { relayResult.textContent = e.message; }

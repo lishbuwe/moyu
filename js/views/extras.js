@@ -1,5 +1,7 @@
 // 墨游 · 番外册：列表、新建、阅读与重写
 
+import { pocketTemplate, renderPocket } from '../pocket.js';
+import { enrich, describeEvidence } from '../evidence.js';
 import { db } from '../db.js';
 import { thoughtPanel, el, uid, toast, menu, sheet, promptText, ago, approxTokens } from '../util.js';
 import { getConnections, connLabel, getModules, go, setCurrentStory, watchStory, PLAY_KEYS, getPrefs } from '../state.js';
@@ -105,7 +107,7 @@ async function newExtra(story, nodes) {
   if(!fresh){toast('找不到这个故事');return;}
   story = fresh; nodes = new Map((await db.byStory(story.id)).map(n=>[n.id,n]));
   await migrateCheckpoints(nodes, db);
-  const templates = await getTemplates();
+  const templates = [...await getTemplates(), pocketTemplate];
   const modules = [...(await getModules()), ...(story.localModules || [])];
   const enabledAlways = modules.filter((m) => m.mode !== 'manual' && m.mode !== 'keyword' && story.modules?.[m.id]);
   const chapters = chaptersOf(pathTo(nodes, story.headId));
@@ -165,7 +167,7 @@ async function newExtra(story, nodes) {
     const p = playbookOf(t);
     const layout = layoutOf(t);
     owner.el.hidden = layout === 'show';
-    owner.configure({label:layout==='chat'?'看谁的手机':layout==='report'?'看谁的恋爱脑报告':layout==='fic'?'和谁的同人文':'视角角色',allowSelf:layout!=='fic',mixed:true,multi:layout==='fic'||layout==='report'});
+    owner.configure({label:t===pocketTemplate?'手机主人':layout==='chat'?'看谁的手机':layout==='report'?'看谁的恋爱脑报告':layout==='fic'?'和谁的同人文':'视角角色',allowSelf:layout!=='fic',mixed:t!==pocketTemplate,multi:layout==='fic'||layout==='report'});
     syncTargets();
     reporter.el.hidden = layout !== 'report';
     companions.el.hidden = layout !== 'show';
@@ -181,7 +183,9 @@ async function newExtra(story, nodes) {
       subtypeBox.append(el('div',{class:'field'},el('label',{text:'自定义扩展'}),custom),el('div',{class:'hint',text:'示例仅作启发；AI可根据人设与剧情自由扩展。全程仅生成文字。'}));
       subtypeFields.push({label:'自定义扩展',input:custom});
     }
-    req.placeholder = t ? '这次想看什么？可以不填。例：他们吵架那晚，八卦组在扒' : '想看什么就写什么。例：如果他们小时候就认识；二十年后的同学会';
+    scopeSel.disabled = t === pocketTemplate;
+    if (scopeSel.disabled) scopeSel.value = 'follow';
+    req.placeholder = t === pocketTemplate ? '例如，他生日那晚，凌晨两点以前的记录' : t ? '这次想看什么？可以不填。例：他们吵架那晚，八卦组在扒' : '想看什么就写什么。例：如果他们小时候就认识；二十年后的同学会';
     tplHint.textContent = t ? `${SCOPE_SHORT[t.scope] ? '默认知情范围：' + SCOPE_SHORT[t.scope] + '。' : ''}${t.text.slice(0, 60)}${t.text.length > 60 ? '…' : ''}` : '自定义番外：要求写得越具体越好。写完满意的话，可以在设置里存成模板。';
   };
   tplSel.addEventListener('change', syncTpl); syncTpl();
@@ -216,10 +220,12 @@ async function newExtra(story, nodes) {
         else cast.owner=owner.value();
         if ([cast.owner,cast.partner,cast.subject,cast.reporter].some(p=>p?.kind==='named'&&!p.name)) {toast('请填写人物姓名');return;}
         if(cast.partner?.name && cast.partner.name===cast.protagonist.name){toast('请选择主角以外的同人关系对象');return;}
+        if (t === pocketTemplate && !cast.owner?.name) {toast('请选择手机主人');return;}
         const anchorNo = Number(anchorSel.value) || 0;
         const anchorCh = chapters.find((c) => c.no === anchorNo);
         const x = {
           id: uid(), storyId: story.id, createdAt: Date.now(), updatedAt: Date.now(),
+          ...(t === pocketTemplate && { pocket:true }),
           tplName: t ? t.name : '自定义', tplText: t ? t.text : '', tplScope: t ? t.scope : 'all',
           layout: layoutOf(t), variant: subtypeFields.filter(f=>f.input.value.trim()).map(f=>f.label+'：'+f.input.value.trim()).join('\n'),
           request: req.value.trim(), cast, pov: ['show','chat','fic','report'].includes(layout) ? '' : cast.owner?.name || '', connectionId:apiSelect.value,
@@ -293,7 +299,8 @@ async function renderReader(root, story, nodes, extraId) {
       if (raw) g.append(el('div',{class:'extra-raw',text:stripReasoning(v.text,{streaming:true})}));
       else {
         if (title) g.append(el('h2', { text: title, style: { marginTop: '14px' } }));
-        if (v.layout || x.layout || layoutOf({name:x.tplName}) || /【(?:论坛|聊天|报告|节目|同人|场景|便笺|备忘录)】/.test(v.text)) g.append(renderExtraLayout(v.text,{emphasis:getPrefs().emphasis!==false,dialogueColor:getPrefs().dialogueTint!==false,layout:v.layout || x.layout || layoutOf({name:x.tplName}),reportMode:(v.layout || x.layout || layoutOf({name:x.tplName}))==='report'}));
+        if (x.pocket) g.append(renderPocket(stripReasoning(v.text,{streaming:true}),x.pov || '角色'));
+        else if (v.layout || x.layout || layoutOf({name:x.tplName}) || /【(?:论坛|聊天|报告|节目|同人|场景|便笺|备忘录)】/.test(v.text)) g.append(renderExtraLayout(v.text,{emphasis:getPrefs().emphasis!==false,dialogueColor:getPrefs().dialogueTint!==false,layout:v.layout || x.layout || layoutOf({name:x.tplName}),reportMode:(v.layout || x.layout || layoutOf({name:x.tplName}))==='report'}));
         else blocks.forEach((b, i) => g.append(el('p', { class: [b.includes('\n') ? 'fw' : '', live && i === blocks.length - 1 ? 'cursor' : ''].filter(Boolean).join(' ') || null }, inlineText(b, getPrefs().emphasis !== false, getPrefs().dialogueTint !== false))));
       }
     } else if (live) {
@@ -459,12 +466,19 @@ async function renderReader(root, story, nodes, extraId) {
     const onHide = () => { if (document.visibilityState === 'hidden') void save(); };
     document.addEventListener('visibilitychange', onHide);
     try {
+      if (!resuming && !continuation && x.anchorId && x.recentN !== 0) {
+        const query = [x.request, x.pov, x.tplName, ...ctx.info.cards].filter(Boolean).join(' ');
+        await enrich({ story, ctx, path:pathTo(nodes,x.anchorId), extra:true, query,
+          writer:conn, budget:inputBudgetChars(conn), signal:ctrl.signal })
+          .catch(() => { ctx.info.evidence = { status: '暂不可用，沿用原有资料' }; });
+        if (ctrl.signal.aborted) throw new ApiError('aborted', '已停止');
+      }
       const totalChars = ctx.system.length + messages.reduce((sum, m) => sum + m.content.length, 0);
       if (!resuming && totalChars > inputBudgetChars(conn)) throw new ApiError('input_budget', '番外输入超过预算，尚未发送请求', {
         hint: `目前约 ${totalChars.toLocaleString()} 字，预算 ${inputBudgetChars(conn).toLocaleString()} 字。已先削减检索细节；请减少手选章节、角色卡或提高连接的输入预算。`,
       });
       const r = await streamWithRetry(conn, {
-        collectThought: !!getPrefs().showThought, system: ctx.system, messages, signal: ctrl.signal, maxTokens: Number(conn.maxTokens) || Math.min(8000, Math.ceil(lengthOf(x.length)[1] * 2) + 1500),
+        backgroundRetry: true, collectThought: !!getPrefs().showThought, system: ctx.system, messages, signal: ctrl.signal, maxTokens: Number(conn.maxTokens) || Math.min(8000, Math.ceil(lengthOf(x.length)[1] * 2) + 1500),
         resumeJob, relayServer: saved?.server || '',
         onJob: async (jobId, server) => {
           v.relayJob = jobId;
@@ -495,7 +509,7 @@ async function renderReader(root, story, nodes, extraId) {
       pendingRelay = !!v.relayJob && (['relay_network', 'relay_auth', 'relay_config'].includes(err.kind) || (err.kind === 'aborted' && ['leave', 'reconnect'].includes(ctrl.signal.reason)));
       if (pendingRelay) {
         v.status = 'streaming'; autoResume = err.kind === 'relay_network';
-        v.error = { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成，回到前台或恢复网络后会自动接回，也可点“接回后台生成”。完成后 30 分钟内可以取回。' };
+        v.error = { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成，回到前台或恢复网络后会自动接回，也可点“接回后台生成”。保留时间取决于转发服务器版本。' };
       } else if (err.kind === 'aborted') { v.stopped = has; v.status = has ? 'partial' : 'error'; v.error = has ? null : { message: '已停止', hint: '还没写出内容就停下了，可以点“重写”。' }; }
       else { v.status = has ? 'partial' : 'error'; v.error = err; }
     } finally {
@@ -545,6 +559,7 @@ async function renderReader(root, story, nodes, extraId) {
       const s = sheet({ title: v?.context ? '这个版本保存的请求素材' : '当前素材预览' });
       s.body.append(
         el('div', { class: 'hint', style: { marginTop: 0, marginBottom: '10px' } }, `共约 ${ctx.info.totalChars.toLocaleString()} 字（粗估约 ${approxTokens(ctx.info.totalChars).toLocaleString()} token）。携带原文章节：${ctx.info.chapters.length ? '第 ' + ctx.info.chapters.join('、') + ' 章' : '无'}；角色卡：${ctx.info.cards.join('、') || '无'}。`),
+        ...(ctx.info.evidence ? [el('div',{class:'hint',text:describeEvidence(ctx.info.evidence)})] : []),
         ...ctx.info.parts.map((p) => el('details', { class: 'card', style: { padding: '10px 12px' } }, el('summary', { style: { cursor: 'pointer', fontSize: '14px' }, text: `${p.label} · ${p.chars.toLocaleString()} 字` }), el('pre', { class: 'raw', text: p.text }))),
         el('details', { class: 'card', style: { padding: '10px 12px' } }, el('summary', { style: { cursor: 'pointer', fontSize: '14px' }, text: '最后的要求' }), el('pre', { class: 'raw', text: ctx.messages[0].content })));
       s.foot.append(el('button', { class: 'btn primary', onclick: () => s.close() }, '关闭'));

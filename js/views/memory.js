@@ -1,5 +1,6 @@
 // 墨游 · 记忆（前情档案）：查看、修改、整理
 
+import { readEvidence, saveEvidence } from '../evidence.js';
 import { db } from '../db.js';
 import { el, toast, sheet } from '../util.js';
 import { resolveConnection, getConnections, getPrefs, connLabel, go, setCurrentStory, watchStory, PLAY_KEYS } from '../state.js';
@@ -42,6 +43,40 @@ export async function render(root, { id }) {
   const migration = await migrateCheckpoints(nodes, db);
   if (migration.failed) toast(`${migration.failed} 份旧档案暂未迁移，已保留原文；请检查设备存储空间`, 5000);
   const conns = await getConnections();
+  let lookup = await readEvidence(id);
+  const writer = await resolveConnection(story);
+  function evidenceCard() {
+    const box = el('details', {class:'card'});
+    const summary = el('summary', {style:{cursor:'pointer'}});
+    const picker = el('select', {'aria-label':'回忆助手连接'}, el('option',{value:''},'选择独立连接'));
+    for (const c of conns) if (c.id !== writer?.id) picker.append(el('option',{value:c.id},connLabel(c)));
+    const storyOn = el('input', { type:'checkbox', 'aria-label':'正文查旧事' });
+    const extraOn = el('input', { type:'checkbox', 'aria-label':'全知番外补查' });
+    const toggle = (title, note, input) => el('div',{class:'switch-row'},
+      el('div',{class:'lbl'},title,el('small',{},note)),el('label',{class:'switch'},input,el('span')));
+    function refresh() {
+      picker.value = lookup.connection || '';
+      const ready = !!picker.value;
+      storyOn.checked = ready && !!lookup.story;
+      extraOn.checked = ready && !!lookup.extra;
+      storyOn.disabled = extraOn.disabled = !ready;
+      summary.textContent = '回忆助手 · ' + ([storyOn.checked && '正文', extraOn.checked && '番外'].filter(Boolean).join('、') || '未开启');
+    }
+    refresh();
+    box.addEventListener('change',async () => {
+      const next = { connection:picker.value, story:!!picker.value && storyOn.checked, extra:!!picker.value && extraOn.checked };
+      picker.disabled = storyOn.disabled = extraOn.disabled = true;
+      try { await saveEvidence(id,next); lookup = next; }
+      catch { toast('回忆助手设置未保存'); }
+      finally { picker.disabled = false; refresh(); }
+    });
+    box.append(summary,el('div',{class:'field',style:{marginTop:'14px'}},el('label',{},'筛选旧正文的连接'),picker),
+      el('div',{class:'hint'},picker.options.length < 2 ? '先在设置中添加另一条 API 连接。' : '建议选低价模型。与写作连接相同时自动跳过。'),
+      toggle('正文查旧事','每轮最多筛选一次，补充最多 3 段原文。',storyOn),
+      toggle('全知番外补查','缺少线索时再查一次，共补充最多 6 段。',extraOn),
+      el('div',{class:'hint'},'仅对本机这本故事生效。会把要求和候选原文发送给所选连接，单独计费。关闭后仍会在本机检索。'));
+    return box;
+  }
   let running = null;
   let destroyed = false;
   let statusEl = null;
@@ -110,6 +145,7 @@ export async function render(root, { id }) {
         cp && !stop ? el('button', { class:'btn small', onclick:async () => {
           try { await openEdition(story,path,cp,await archiveConn(story),async () => { showOriginal = false; await reload(); }, {host:root}); } catch (e) { toast(e.message); }
         } }, '整合已有记忆') : null), status, editionLine),
+      evidenceCard(),
       el('details', {class:'card'}, el('summary',{text:'整理设置与更多操作'}),
         el('div',{class:'switch-row'}, el('label',{text:'自动整理间隔（章，0 为关闭）'}),every),
         el('div',{class:'field'}, el('label',{text:'整理用的连接'}),connSel),

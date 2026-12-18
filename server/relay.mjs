@@ -1,4 +1,5 @@
 // 墨游 · 临时内存转发器。请求内容及凭证不落盘、不写日志。
+import { setTimeout as wait } from 'node:timers/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { lookup as dnsLookup } from 'node:dns/promises';
@@ -7,7 +8,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createGunzip, createInflate, createBrotliDecompress } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 
-export const VERSION = '1.0.1';
+export const VERSION = '1.1.0';
 const denied = new BlockList();
 for (const [ip, mask] of [
   ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
@@ -68,9 +69,9 @@ function upstreamRequest(target, headers, body, signal) {
 export function createRelayServer({
   token, origins = ['https://lishbuwe.github.io'], lookup = dnsLookup,
   requestUpstream = upstreamRequest, log = (entry) => console.info(JSON.stringify(entry)),
-  now = Date.now, ttl = 30 * 60_000, maxJobs = 20, maxCompletedJobs = 100,
+  now = Date.now, ttl = 24 * 60 * 60_000, failureTtl = Math.min(ttl, 30 * 60_000), maxJobs = 20, maxCompletedJobs = 100,
   maxRetainedBytes = 64 * 1024 * 1024, maxBytes = 5 * 1024 * 1024,
-  maxBody = 2 * 1024 * 1024, maxRunMs = 15 * 60_000,
+  maxBody = 2 * 1024 * 1024, maxRunMs = 30 * 60_000, retryBaseMs = 3000,
 } = {}) {
   if (typeof token !== 'string' || token.length < 32) throw new Error('RELAY_TOKEN 必须是至少 32 位的随机口令');
   const jobs = new Map();
@@ -107,10 +108,25 @@ export function createRelayServer({
     finally { listener.pumping = false; }
   };
   const run = async (job, target, headers, body) => {
-    job.timer = setTimeout(() => { finish(job, '生成超过 15 分钟，已停止'); job.abort.abort(); }, maxRunMs);
+    job.timer = setTimeout(() => { finish(job, '生成超时，已停止'); job.abort.abort(); }, maxRunMs);
     job.timer.unref();
     try {
-      const upstream = await requestUpstream(target, headers, body, job.abort.signal);
+      // Only retry explicit HTTP rejections before exposing the response.
+      // Never replay a dropped socket, ambiguous POST, or partially consumed stream.
+      let upstream;
+      for (let attempt = 0; ; attempt++) {
+        job.abort.signal.throwIfAborted();
+        upstream = await requestUpstream(target, headers, body, job.abort.signal);
+        const status = upstream.statusCode;
+        if (!job.retry || job.state !== 'running' || attempt >= 10 ||
+            !(status === 429 || (status >= 500 && status <= 599))) break;
+        const hint = upstream.headers['retry-after'];
+        const retryAfter = /^\d+$/.test(hint) ? Number(hint) * 1000 : (Date.parse(hint) - now() || 0);
+        const delay = Math.max(retryAfter, Math.min(300000, retryBaseMs * 2 ** attempt));
+        if (now() - job.createdAt + delay >= Math.min(maxRunMs, 25 * 60000)) break;
+        upstream.destroy();
+        await wait(delay, undefined, { signal: job.abort.signal });
+      }
       if (job.state !== 'running') { upstream.destroy(); return; }
       job.upstreamStatus = upstream.statusCode;
       job.contentType = upstream.headers['content-type'] || 'application/octet-stream';
@@ -136,7 +152,7 @@ export function createRelayServer({
     } catch { finish(job, '上游连接失败或生成中途断开'); }
   };
   const sweep = () => {
-    for (const [id, job] of jobs) if (job.endedAt != null && now() - job.endedAt >= ttl) {
+    for (const [id, job] of jobs) if (job.endedAt != null && now() - job.endedAt >= (job.state === 'done' && job.upstreamStatus >= 200 && job.upstreamStatus < 300 ? ttl : failureTtl)) {
       for (const { res } of job.listeners) res.destroy();
       jobs.delete(id);
     }
@@ -187,7 +203,7 @@ export function createRelayServer({
         const headers = requestHeaders(input.headers);
         const target = await checkedTarget(input.url, lookup);
         if (activeCount() >= maxJobs) throw problem(503, '正在生成的转发任务已满，请稍后再试');
-        const job = { id: randomUUID(), state: 'running', upstreamStatus: null, contentType: '', chunks: [], bytes: 0,
+        const job = { id: randomUUID(), retry: input.backgroundRetry === true, state: 'running', upstreamStatus: null, contentType: '', chunks: [], bytes: 0,
           createdAt: now(), endedAt: null, error: null, abort: new AbortController(), listeners: new Set(), host: target.url.hostname };
         job.ready = new Promise((resolve) => { job.readyResolve = resolve; });
         jobs.set(job.id, job);

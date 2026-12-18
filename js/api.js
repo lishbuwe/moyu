@@ -332,7 +332,7 @@ export async function streamChat(conn, opts = {}) {
     throw e;
   }
 }
-async function streamChatRaw(conn, { collectThought = false, system, messages = [], cachePrefix = '', maxTokens, signal, onText = () => {}, onThinking = () => {}, onCacheCreate, onJob, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000 }) {
+async function streamChatRaw(conn, { backgroundRetry = false, collectThought = false, system, messages = [], cachePrefix = '', maxTokens, signal, onText = () => {}, onThinking = () => {}, onCacheCreate, onJob, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000 }) {
   const originalConn = conn;
   if (!resumeJob) { checkConn(conn); conn = await effectiveConn(conn); }
   const format = guessFormat(conn);
@@ -359,11 +359,11 @@ async function streamChatRaw(conn, { collectThought = false, system, messages = 
     ? new ApiError(viaRelay ? 'relay_network' : 'timeout', '长时间没有响应', { hint: viaRelay ? '服务器仍会继续生成，回到前台或点“接回后台生成”可重新获取。' : '网络太慢或接口卡住了。已收到的部分会保留，可以续写或重试。', partial: text, url })
     : new ApiError('aborted', '已停止', { partial: text, url }));
 
-  arm(firstByteMs);
+  arm(viaRelay && backgroundRetry ? Math.max(firstByteMs, 31 * 60000) : firstByteMs);
   let res;
   try {
     const init = { method: 'POST', headers: headersFor(format, conn, url), body: JSON.stringify(body), signal: ctrl.signal };
-    res = viaRelay ? await relayFetch(url, init, { config, onJob, resumeJob, relayServer }) : await fetch(url, init);
+    res = viaRelay ? await relayFetch(url, init, { config, onJob, resumeJob, relayServer, backgroundRetry }) : await fetch(url, init);
   } catch (e) {
     clearTimeout(timer);
     if (ctrl.signal.aborted) throw abortedErr();

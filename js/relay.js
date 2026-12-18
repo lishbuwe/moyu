@@ -58,7 +58,7 @@ export async function cancelRelayJob(id, server) {
 }
 
 /** 返回 fetch 形状的 Response；重放从 0 开始，继续复用原有模型解析器。 */
-export async function relayFetch(url, init, { config, resumeJob = null, relayServer = '', onJob = () => {} } = {}) {
+export async function relayFetch(url, init, { config, backgroundRetry = false, resumeJob = null, relayServer = '', onJob = () => {} } = {}) {
   config ||= await getRelay();
   if (!config.on || !config.url || !config.token) throw new RelayError('relay_config', '请先在设置里启用服务器转发');
   if (relayServer && relayUrl(config.url) !== relayUrl(relayServer)) throw new RelayError('relay_config', '这一章在另一台转发服务器上，请恢复原来的服务器设置后接回');
@@ -72,14 +72,14 @@ export async function relayFetch(url, init, { config, resumeJob = null, relaySer
   const cleanup = () => signal?.removeEventListener('abort', onAbort);
   const state = async () => {
     const res = await call(config, '/jobs/' + encodeURIComponent(id), { signal });
-    if (res.status === 404) throw new RelayError('relay_expired', '后台生成任务已过期或服务器已重启', { status: 404, hint: '服务器只保留完成后 30 分钟的结果。已收到的内容会保留，可以续写或重试。' });
+    if (res.status === 404) throw new RelayError('relay_expired', '后台生成任务已过期或服务器已重启', { status: 404, hint: '任务可能已过保留期限。已收到的内容会保留，可以续写或重试。' });
     if (!res.ok) throw new RelayError('relay_network', '暂时无法查询转发任务', { status: res.status });
     return res.json();
   };
   try {
     if (!id) {
       const res = await call(config, '/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url, method: init.method, headers: Object.fromEntries(new Headers(init.headers)), body: init.body }), signal });
+        body: JSON.stringify({ url, ...(backgroundRetry && { backgroundRetry:true }), method: init.method, headers: Object.fromEntries(new Headers(init.headers)), body: init.body }), signal });
       if (!res.ok) {
         const error = await res.json().catch(() => ({}));
         if (res.status === 503 && /任务.*满/.test(error.error || '')) {
@@ -93,14 +93,14 @@ export async function relayFetch(url, init, { config, resumeJob = null, relaySer
       if (signal?.aborted) { onAbort(); signal.throwIfAborted(); }
     }
     const res = await call(config, '/jobs/' + encodeURIComponent(id) + '/stream?from=0', { signal });
-    if (res.status === 404) throw new RelayError('relay_expired', '后台生成任务已过期或服务器已重启', { status: 404, hint: '服务器只保留完成后 30 分钟的结果。已收到的内容会保留，可以续写或重试。' });
+    if (res.status === 404) throw new RelayError('relay_expired', '后台生成任务已过期或服务器已重启', { status: 404, hint: '任务可能已过保留期限。已收到的内容会保留，可以续写或重试。' });
     if (!res.ok) throw new RelayError('relay_network', '连不上转发服务器的生成任务', { status: res.status });
     if (res.headers.get('X-Job-State') === 'error' && Number(res.headers.get('X-Upstream-Status')) !== 200) {
       const job = await state();
       await res.body?.cancel();
       throw new RelayError('relay_job', job.error || '后台生成失败', { hint: '已收到的部分会保留，可以续写或重试。' });
     }
-    // 任务在服务器端出错（如超过 15 分钟）但上游已返回过内容时，不在这里拦截：
+    // 任务在服务器端出错（如任务超时）但上游已返回过内容时，不在这里拦截：
     // 先把服务器缓存的已生成部分读完，下方 pull 结束时会按任务状态抛出 job.error，
     // api 层会把已收到的正文存为 partial，界面能显示并可续写。
     const status = Number(res.headers.get('X-Upstream-Status'));
