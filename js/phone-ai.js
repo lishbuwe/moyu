@@ -140,7 +140,7 @@ export function generateMobile(s,request,signal) {
     return updatePhone(s,b=>{
       if(request.regenerate){
         const last=thread(s,request.room,request.app).at(-1);
-        for(const e of b.events) if(e.batch===last.batch) e.replacedBy=records[0].id;
+        records[0].replacesBatch=last.batch;
       }
       b.events.push(...records);
     },signal);

@@ -3,7 +3,7 @@ import { go,getConnections,connLabel } from '../state.js';
 import { db } from '../db.js';
 import { compressPhoto,validPhoto } from '../vision.js';
 import { APPS,publicApp,openPhone,updatePhone,who,label,owner,thread,feed,roomName,summary,
-  sendMessage,createPost,comments,respond,reactions,toggle,topics,visibility,syncPreview,syncPhone } from '../phone.js';
+  sendMessage,createPost,comments,respond,reactions,toggle,topics,visibility,syncPreview,syncPhone,unsyncPhone,setPicture,unreadMessages,markSeen } from '../phone.js';
 import { generateMobile } from '../phone-ai.js';
 import { pictureEditor, imageSettings } from './phone-images.js';
 
@@ -32,12 +32,17 @@ function choosePeople(title,people,done,minimum=1) {
   },'btn primary'));
 }
 
+// 未发送草稿只留在本页内存，按故事、章节、应用、马甲和会话区分。
+const drafts=new Map();
+if(typeof window!=='undefined')window.addEventListener('moyu:story-deleted',e=>{
+  for(const key of drafts.keys()) if(JSON.parse(key)[0]===e.detail?.id) drafts.delete(key);
+});
 export async function render(root,{id}) {
   let state;
   try {state=await openPhone(id);} catch(e){toast(e.message);go('');return;}
   let app='wx',room='',quote='',filter='',stars=false,tab='chats',limit=30;
   let loading=null,disposed=false,refreshing=false;
-  const idle=new Set(),drafts=new Map();
+  const idle=new Set();
   const shell=div('view ph');
   root.append(shell);
   const back=()=>go('play/'+encodeURIComponent(id));
@@ -67,19 +72,31 @@ export async function render(root,{id}) {
     }
   }
   const roomKey=(key)=>JSON.stringify([app,owner(state,app).id,key]);
+  const acknowledged=new Set();
   function unread(key) {
-    const rows=thread(state,key,app),last=state.book.read[roomKey(key)];
-    return rows.slice(rows.findIndex(x=>x.id===last)+1).filter(e=>e.by!==owner(state,app).id).length;
+    return unreadMessages(state,key,app).filter(e=>!acknowledged.has(e.id)).length;
   }
-  async function leaveRoom(){
-    const key=roomKey(room),last=thread(state,room,app).at(-1);
-    if(!loading && last) state=await updatePhone(state,b=>{b.read[key]=last.id;});
+  function rememberVisible() {
+    if(disposed || !room || !shell.isConnected || document.hidden || shell.closest('.parked'))return;
+    const rows=unreadMessages(state,room,app).filter(e=>!acknowledged.has(e.id));
+    if(!rows.length)return;
+    for(const e of rows)acknowledged.add(e.id);
+    markSeen(state,rows).catch(()=>{
+      for(const e of rows)acknowledged.delete(e.id);
+      toast('未能保存已读状态');
+    });
+  }
+  document.addEventListener('visibilitychange',rememberVisible);
+  function leaveRoom(){
+    rememberVisible();
     room='';quote='';limit=30;draw(true);
   }
   function enter(key){room=key;quote='';limit=60;draw(true);}
   function draw(reset=false){
     if(disposed)return;
     const previous=shell.querySelector('.ph-scroll')?.scrollTop||0;
+    const input=shell.querySelector('textarea');
+    const selection=input && document.activeElement===input?[input.selectionStart,input.selectionEnd]:null;
     const title=room?roomName(state,room):APPS[app];
     const person=owner(state,app);
     const top=div('topbar',btn('‹',room?leaveRoom:back,'icon-btn'),div('title',title,
@@ -99,7 +116,12 @@ export async function render(root,{id}) {
     else if(app==='wx') directory(body);
     else community(body);
     scroll.scrollTop=reset?(room?scroll.scrollHeight:0):previous;
-    if(reset&&room)requestAnimationFrame(()=>{scroll.scrollTop=scroll.scrollHeight;});
+    const next=shell.querySelector('textarea');
+    if(next&&selection){
+      next.focus({preventScroll:true});
+      next.setSelectionRange(...selection);
+    }
+    if(room)requestAnimationFrame(()=>{if(reset)scroll.scrollTop=scroll.scrollHeight;rememberVisible();});
   }
   function directory(body){
     const groups=state.book.groups;
@@ -164,7 +186,7 @@ export async function render(root,{id}) {
     }));
   }
   function chat(body){
-    const rows=thread(state,room,app),key=roomKey(room),me=owner(state,app);
+    const rows=thread(state,room,app),key=JSON.stringify([id,state.anchor,roomKey(room)]),me=owner(state,app);
     const q=rows.find(x=>x.id===quote);
     if(rows.length>limit)body.append(btn('看更早的消息',()=>{limit+=60;draw();}));
     if(!rows.length)body.append(div('empty','从这里开始聊天'));
@@ -177,17 +199,18 @@ export async function render(root,{id}) {
     }
     const ta=el('textarea',{rows:1,placeholder:'写消息…',maxlength:4000});
     ta.value=drafts.get(key)||'';
-    ta.oninput=()=>drafts.set(key,ta.value);
+    ta.oninput=()=>ta.value?drafts.set(key,ta.value):drafts.delete(key);
     const send=async()=>{
       guard();
       const text=ta.value.trim();if(!text)return;
       const req={app,room};
+      ta.readOnly=true;
       loading=new AbortController();
       try {
         state=await sendMessage(state,app,room,text,quote);
         quote='';drafts.delete(key);
       } catch(e) {
-        loading=null;idle.forEach(fn=>fn());throw e;
+        ta.readOnly=false;loading=null;idle.forEach(fn=>fn());throw e;
       }
       loading=null;
       if(disposed)return;
@@ -275,7 +298,7 @@ export async function render(root,{id}) {
     if(p.pictures?.length)card.append(div('ph-gallery',...p.pictures.map((pic,i)=>btn(art(pic),()=>{
       guard();close?.();
       pictureEditor(pic,async result=>{
-        await save(updatePhone(state,b=>{b.events.find(x=>x.id===p.id).pictures[i]=result;}));
+        await save(setPicture(state,p,i,result));
         if(close)detail(p.id);
       },id);
     },'ph-photo'))));
@@ -285,7 +308,7 @@ export async function render(root,{id}) {
       btn('转发 '+feed(state,p.app).filter(e=>e.repost===p.id).length,()=>{close?.();postEditor(p);}));
     if(!p.pictures?.length && p.by===me.id)toolbar.append(btn('配图',()=>{
       guard();close?.();pictureEditor({caption:p.text.slice(0,320)},async result=>{
-        await save(updatePhone(state,b=>{b.events.find(x=>x.id===p.id).pictures=[result];}));
+        await save(setPicture(state,p,0,result));
         if(close)detail(p.id);
       },id);
     }));
@@ -332,7 +355,7 @@ export async function render(root,{id}) {
     s.body.append(hint('仅发送你确认的文字，原章节不变。下轮正文优先携带最近约 1800 字同步内容。取消同步只影响后续请求。'));
     if(links.length)s.body.append(el('details',{class:'card'},el('summary',{},'本线已同步 · '+links.length),
       ...[...links].reverse().map(l=>div('ph-copy',l.text,btn('取消同步',async()=>{
-        await save(updatePhone(state,b=>{b.links.find(x=>x.id===l.id).removed=true;}));s.close();
+        await save(unsyncPhone(state,l.id));s.close();
       })))));
     const ids=new Set(),list=div('ph-list');
     let page=0;
@@ -376,7 +399,10 @@ export async function render(root,{id}) {
     },'btn primary'));
   }
   draw(true);
-  const dispose=()=>{disposed=true;loading?.abort();};
+  const dispose=()=>{
+    document.removeEventListener('visibilitychange',rememberVisible);
+    disposed=true;loading?.abort();
+  };
   dispose.busy=()=>!!loading;
   dispose.onIdle=fn=>{idle.add(fn);return ()=>idle.delete(fn);};
   dispose.show=()=>{if(!loading)reload();else draw(true);};

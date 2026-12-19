@@ -190,6 +190,7 @@ export const db = {
           if(!st.result) throw Error('故事已删除');
           result=edit(st.result,ns.result,read.result);
           kv.put(result,key);
+          kv.put(result.links,'phone.links.'+storyId);
         } catch(e){failure=e;tx.abort();}
       };
       tx.oncomplete=()=>resolve(result);
@@ -205,6 +206,7 @@ export const db = {
     for(const c of story?.cards||[]) if(c.guest) await db.del('kv','guest.read.'+JSON.stringify([storyId,c.id]));
     await db.del('kv','phone.v1.'+storyId);
     await db.del('kv','phone.conn.'+storyId);
+    await db.del('kv','phone.links.'+storyId);
     await db.del('kv','evidence.v1.'+storyId);
     await db.del('kv', 'extraEvidence.' + storyId);
     await db.del('stories', storyId);
@@ -342,8 +344,13 @@ export async function importData(data) {
           for (const s of stories) {
             tx.objectStore('stories').put(s);
             const phone=phones.find(p=>p.storyId===s.id);
-            if (phone) kv.put(phone,'phone.v1.'+s.id);
-            else if(Array.isArray(data.phones)) kv.delete('phone.v1.'+s.id);
+            if (phone) {
+              kv.put(phone,'phone.v1.'+s.id);
+              kv.put(phone.links,'phone.links.'+s.id);
+            } else if(Array.isArray(data.phones)) {
+              kv.delete('phone.v1.'+s.id);
+              kv.delete('phone.links.'+s.id);
+            }
           }
           for(const n of nodes) ns.put(n);
           for(const x of extras) tx.objectStore('extras').put(x);

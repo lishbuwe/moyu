@@ -326,3 +326,74 @@ test('后台生成能离开页面，任务取消不写迟到的 AI 消息，保�
     assert.deepEqual((await P.openPhone('book')).events.map(e=>e.text),['我已经到了']);
   }finally{dispose();}
 });
+
+test('同一批消息在两个后续分支重写，各看本线版本，回到分叉前仍看原话',async()=>{
+  s=await generateMobile(s,cfg);
+  const old=s.events[0];
+  await db.put('nodes',{...s.path[0],id:'other-future',parentId:'chapter',text:'另一场雨'});
+  for(const [head,text] of [['later','往前走'],['other-future','在原地等']]){
+    s=await setHead(head);
+    assert.deepEqual(s.events.map(e=>e.id),[old.id]);
+    response=JSON.stringify({messages:[{by:account,text}]});
+    s=await generateMobile(s,{...cfg,regenerate:true});
+    assert.deepEqual(s.events.map(e=>e.text),[text]);
+  }
+  assert.deepEqual((await setHead('later')).events.map(e=>e.text),['往前走']);
+  assert.deepEqual((await setHead('chapter')).events.map(e=>e.text),[old.text]);
+});
+
+test('取消同步和改配图按断点生效，旧分支、兄弟分支和恢复后的正文读取一致',async()=>{
+  s=await P.createPost(s,'red','河边',{pictures:[{caption:'原图'}]});
+  const post=s.events[0];
+  s=await P.syncPhone(s,[post.id],'共同记录');
+  await db.put('nodes',{...s.path[0],id:'sibling',parentId:'chapter',text:'晚一点'});
+  s=await setHead('later');
+  s=await P.setPicture(s,s.events[0],0,{caption:'新图'});
+  s=await P.unsyncPhone(s,s.links[0].id);
+  assert.equal(s.links.length,0);assert.equal(await P.phoneMaterial('book',s.path),'');
+  assert.equal(P.feed(s,'red')[0].pictures[0].caption,'新图');
+  s=await P.syncPhone(s,[post.id],'新分支记录');
+  const data=await exportStory('book');
+  await db.delStory('book');
+  assert.equal(await P.phoneMaterial('book',s.path),'');
+  await importData(data);
+  for(const head of ['chapter','sibling','later']){
+    s=await setHead(head);
+    assert.equal(s.links.length,1);
+    assert.equal(P.feed(s,'red')[0].pictures[0].caption,head==='later'?'新图':'原图');
+    const prompt=await P.phoneMaterial('book',s.path);
+    assert.equal(prompt.includes('共同记录'),head!=='later');
+    assert.equal(prompt.includes('新分支记录'),head==='later');
+  }
+});
+
+test('正文正常读取只访问摘录索引，旧版无索引时仍可接档',async()=>{
+  s=await P.sendMessage(s,'wx',account,'旧记录');
+  s=await P.syncPhone(s,[s.events[0].id],'收到车票');
+  const read=db.kvGet,keys=[];
+  try{
+    db.kvGet=async(k,f)=>{keys.push(k);return read(k,f);};
+    assert.match(await P.phoneMaterial('book',s.path),/收到车票/);
+    assert.deepEqual(keys,['phone.links.book']);
+    await db.del('kv','phone.links.book');
+    assert.match(await P.phoneMaterial('book',s.path),/收到车票/);
+  }finally{db.kvGet=read;}
+});
+
+test('前台阅读不影响待生成任务或其他分支，后台到达的消息保持未读',async()=>{
+  s=await generateMobile(s,cfg);
+  const first=P.unreadMessages(s,account);
+  assert.equal(first.length,1);
+  await P.markSeen(s,first);
+  s=await P.sendMessage(s,'wx',account,'我到了');
+  assert.equal(P.unreadMessages(s,account).length,0);
+  s=await setHead('later');
+  s=await generateMobile(s,cfg);
+  assert.equal(P.unreadMessages(s,account).length,1);
+  s=await setHead('chapter');
+  assert.equal(P.unreadMessages(s,account).length,0);
+  s=await generateMobile(s,cfg);
+  await P.markSeen(s,P.unreadMessages(s,account));
+  s=await setHead('later');
+  assert.equal(P.unreadMessages(s,account).length,1);
+});

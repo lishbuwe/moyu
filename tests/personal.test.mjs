@@ -59,7 +59,7 @@ test('主网页升级只清理自己的旧缓存，离线查找不读取其他�
   const handlers = {}, deleted = [], opened = [];
   const source = await readFile(new URL('../sw.js', import.meta.url), 'utf8');
   vm.runInNewContext(source, {
-    self: { addEventListener: (type, fn) => handlers[type] = fn, clients: { claim: async () => {} }, location: { origin: 'https://yl2c.github.io' } },
+    self: { addEventListener: (type, fn) => handlers[type] = fn, clients: { claim: async () => {} }, location: { origin: 'https://yl2c.github.io', href: 'https://yl2c.github.io/moyu/sw.js' } },
     caches: {
       keys: async () => ['moyu-v0.6.14', 'yl2c-cache', 'moyu-yl2c-personal-old', 'moyu-vold', 'moyu-v' + APP_VERSION],
       delete: async key => deleted.push(key),
@@ -70,7 +70,7 @@ test('主网页升级只清理自己的旧缓存，离线查找不读取其他�
   let finished;
   handlers.activate({ waitUntil: p => finished = p }); await finished;
   assert.deepEqual(deleted, ['moyu-v0.6.14', 'moyu-vold']);
-  handlers.fetch({ request: { method: 'GET', url: 'https://yl2c.github.io/moyu/' }, respondWith: p => finished = p });
+  handlers.fetch({ request: { method: 'GET', url: 'https://yl2c.github.io/moyu/', headers:new Headers(), mode:'navigate' }, respondWith: p => finished = p });
   assert.equal(await finished, 'personal-index');
   assert.deepEqual(opened, ['moyu-v' + APP_VERSION]);
 });
@@ -103,17 +103,42 @@ test('在线取文件必须重新核验服务器，离线可回退，第三方 A
   const handlers = {}, fetched = [], saved = [];
   const source = await readFile(new URL('../sw.js', import.meta.url), 'utf8');
   vm.runInNewContext(source, {
-    self: { addEventListener: (type, fn) => handlers[type] = fn, location: { origin: 'https://yl2c.github.io' } },
+    self: { addEventListener: (type, fn) => handlers[type] = fn, location: { origin: 'https://yl2c.github.io', href: 'https://yl2c.github.io/moyu/sw.js' } },
     caches: { open: async () => ({ put: async (req, res) => saved.push(await res.text()) }) },
     fetch: async (req, init) => { fetched.push({ url: req.url, cache: init.cache }); return new Response('新版右侧按钮'); },
     URL, setTimeout: () => {},
   });
   let finished;
-  handlers.fetch({ request: { method: 'GET', url: 'https://yl2c.github.io/moyu/js/views/play.js' }, respondWith: p => finished = p });
+  handlers.fetch({ request: new Request('https://yl2c.github.io/moyu/js/views/play.js'), waitUntil: () => {}, respondWith: p => finished = p });
   assert.equal(await (await finished).text(), '新版右侧按钮');
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(fetched[0].cache, 'no-cache');
   assert.deepEqual(saved, ['新版右侧按钮']);
-  handlers.fetch({ request: { method: 'GET', url: 'https://api.example/v1/models' }, respondWith: () => assert.fail('不能拦截第三方 API') });
+  handlers.fetch({ request: new Request('https://api.example/v1/models'), respondWith: () => assert.fail('不能拦截第三方 API') });
   assert.equal(fetched.length, 1);
+});
+
+test('离线包只接管清单内静态文件，不缓存同域云备份、鉴权请求、图片响应和禁止存储的响应',async()=>{
+  const handlers={},saved=[],pending=[];
+  const base='https://app.example/preview/';
+  const source=await readFile(new URL('../sw.js',import.meta.url),'utf8');
+  vm.runInNewContext(source,{
+    self:{location:new URL(base+'sw.js'),addEventListener:(k,fn)=>handlers[k]=fn},
+    caches:{open:async()=>({put:async key=>saved.push(key)})},
+    URL,Response,setTimeout:()=>{},fetch:async r=>new Response('content',{headers:r.url.includes('nocache')?{'Cache-Control':'no-store'}:{}}),
+  });
+  const skip=request=>handlers.fetch({request,respondWith:()=>assert.fail('不能缓存 '+request.url)});
+  skip(new Request(base+'dav/file.moyu'));
+  skip(new Request(base+'api/images/generated'));
+  skip(new Request(base+'index.html?account=private'));
+  skip(new Request(base+'index.html',{headers:{Authorization:'Bearer qa'}}));
+  skip(new Request(base+'js/main.js',{cache:'no-store'}));
+  skip(new Request('https://app.example/other/js/main.js'));
+  for(const v of ['nocache','123']){
+    let response;
+    handlers.fetch({request:new Request(base+'js/main.js?v='+v),respondWith:p=>response=p,waitUntil:p=>pending.push(p)});
+    assert.equal(await (await response).text(),'content');
+    await Promise.all(pending);
+  }
+  assert.deepEqual(saved,[base+'js/main.js']);
 });

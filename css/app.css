@@ -655,5 +655,7 @@ button { background: transparent; }
 .ph-gallery .ph-photo img { width:185px; height:185px; }
 @media(prefers-color-scheme:dark) {
   .ph[data-app=red],.ph[data-app=weibo] { --ph-ink:#e29b84; }
-  .ph[data-app=red] .chip.on,.ph[data-app=weibo] .chip.on { color:#211c1c; }
+  .ph .chip.on,.ph .btn.primary,.ph-badge { color:#211c1c; }
+  .ph-dock .is-on { background:var(--accent-soft); }
+  .ph .hint,.ph .sub { color:var(--text2); }
 }

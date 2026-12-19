@@ -20,10 +20,29 @@ function timeline(path) {
   }
   return {anchors,anchor,rows,chapter:rows.at(-1)?.no||0};
 }
+// 撤销与替换只发生在操作所在的分支。兼容旧版直接标注 removed 和 replacedBy 的存档。
+function liveLinks(links,anchors) {
+  return links.filter(l=>anchors.has(l.anchor)&&!l.removed&&!l.removedAt?.some(a=>anchors.has(a)));
+}
+function visibleEvents(events,anchors) {
+  const rows=events.filter(e=>anchors.has(e.anchor));
+  const ids=new Set(rows.map(e=>e.id));
+  const replaced=new Set(rows.map(e=>e.replacesBatch).filter(Boolean));
+  const pictures=new Map();
+  for(const e of rows) if(e.kind==='picture') {
+    if(!pictures.has(e.post))pictures.set(e.post,new Map());
+    pictures.get(e.post).set(e.index,e.picture);
+  }
+  return rows.filter(e=>e.kind!=='picture'&&!replaced.has(e.batch)&&!ids.has(e.replacedBy)).map(e=>{
+    if(e.kind!=='post'||!pictures.has(e.id))return e;
+    const result=[...(e.pictures||[])];
+    for(const [i,picture] of pictures.get(e.id)) result[i]=picture;
+    return {...e,pictures:result};
+  });
+}
 function view({story,path},book) {
   const t=timeline(path);
-  const here=e=>t.anchors.has(e.anchor);
-  const events=book.events.filter(e=>here(e)&&(!e.replacedBy||!book.events.some(x=>x.id===e.replacedBy&&here(x)))),links=book.links.filter(here);
+  const events=visibleEvents(book.events,t.anchors),links=liveLinks(book.links,t.anchors);
   const cp=latestCheckpoint(t.rows.length?path.slice(0,path.indexOf(t.rows.at(-1).node)+1):[]);
   const contacts=(story.cards||[]).filter(c=>c.name?.trim()).map(c=>{
     const id='c:'+(c.id||c.name);
@@ -87,6 +106,15 @@ export function sendMessage(s,app,room,text,quote) {
   const prev=thread(s,room,app).find(e=>e.id===quote);
   return updatePhone(s,b=>b.events.push(event(s,app,owner(s,app),{kind:'msg',room,text,quote:prev?.id})));
 }
+export function setPicture(s,post,index,picture) {
+  if(!feed(s,post.app).includes(post)||!Number.isInteger(index)||index<0||index>3||index>(post.pictures?.length||0))
+    throw Error('配图位置已变动，请重新打开');
+  return updatePhone(s,b=>{
+    const current=b.events.find(e=>e.kind==='picture'&&e.post===post.id&&e.index===index&&e.anchor===s.anchor);
+    if(current) current.picture=picture;
+    else b.events.push({kind:'picture',id:uid(),anchor:s.anchor,post:post.id,index,picture});
+  });
+}
 export function createPost(s,app,text,{audience,pictures=[],repost}={}) {
   if(app==='wx') throw Error('请选择发布平台');
   if(app==='moments' && audience?.some(id=>!s.contacts.some(c=>c.id===id&&!c.hidden))) throw Error('请重新选择可见对象');
@@ -142,14 +170,21 @@ export function syncPhone(s,ids,text) {
   if(s.links.some(l=>!l.removed&&l.ids.some(id=>ids.includes(id)))) throw Error('所选内容中有已同步的记录');
   return updatePhone(s,b=>b.links.push({id:uid(),ids,text:text.trim(),chapter:s.chapter,anchor:s.anchor}));
 }
+export function unsyncPhone(s,id) {
+  if(!s.links.some(l=>l.id===id)) throw Error('当前分支找不到这条同步记录');
+  return updatePhone(s,b=>{
+    const link=b.links.find(l=>l.id===id);
+    (link.removedAt??=[]).push(s.anchor);
+  });
+}
 export async function phoneMaterial(storyId,path) {
-  const book=await db.kvGet('phone.v1.'+storyId,null);
-  if(!book?.links?.length) return '';
+  // 正文页只读取同步摘录，旧版没有摘录索引时才读取整部手机。
+  const links=await db.kvGet('phone.links.'+storyId,null)??(await db.kvGet('phone.v1.'+storyId,null))?.links;
+  if(!links?.length) return '';
   const {anchors}=timeline(path);
   const lines=[];
   let left=1800;
-  for(const link of [...book.links].reverse()){
-    if(link.removed||!anchors.has(link.anchor)) continue;
+  for(const link of liveLinks(links,anchors).reverse()){
     const line='〔第'+link.chapter+'章之后〕'+link.text;
     if(line.length+1>left) continue;
     lines.unshift(line);left-=line.length+1;
@@ -158,4 +193,23 @@ export async function phoneMaterial(storyId,path) {
 }
 export function recentScene(s) {
   return s.rows.slice(-2).map(({node,no})=>'第'+no+'章 '+parseReply(node.text).body.slice(-1000)).join('\n');
+}
+
+// 按实际读过的消息 ID 记已读。当前分支的操作不会把其他分支的新消息一起标记。
+export function unreadMessages(s,room,app='wx') {
+  const rows=thread(s,room,app),me=owner(s,app).id;
+  const old=s.book.read[JSON.stringify([app,me,room])];
+  return rows.slice(rows.findIndex(e=>e.id===old)+1).filter(e=>e.by!==me&&!s.book.seen?.[e.id]);
+}
+export async function markSeen(s,rows) {
+  if(!rows.length)return;
+  const key='phone.v1.'+s.story.id;
+  const ids=new Set(rows.map(e=>e.id));
+  // 读状态不改变剧情版本，不应让正在生成的新消息因版本冲突而丢失。
+  await db.kvUpdate([key],values=>{
+    const book=values[key];
+    if(!book)return {values:{}};
+    for(const e of book.events) if(ids.has(e.id))(book.seen??={})[e.id]=true;
+    return {values:{[key]:book}};
+  });
 }

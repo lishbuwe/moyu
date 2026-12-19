@@ -2,7 +2,7 @@
 // 只缓存本站的页面文件；API 请求一律不经过缓存。
 // 先向服务器核验最新文件，取不到再用离线缓存；安装时绕过 HTTP 旧缓存。
 const CACHE_PREFIX = 'moyu-v';
-const CACHE = CACHE_PREFIX + '0.6.16.73';
+const CACHE = CACHE_PREFIX + '0.6.16.74';
 const ASSETS = [
   './',
   './index.html',
@@ -90,22 +90,29 @@ function timeout(ms) {
   return new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms));
 }
 
+// 仅缓存清单内的静态资源。同源的模型、图片下载和云备份也不能进入离线缓存。
+const staticFiles=new Set(ASSETS.map(path=>new URL(path,self.location.href).pathname));
 self.addEventListener('fetch', (e) => {
   const req = e.request;
-  if (req.method !== 'GET') return;
-  const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return; // 不碰 API 和其他网站
-  e.respondWith(
-    Promise.race([fetch(req, { cache: 'no-cache' }), timeout(4000)])
-      .then((res) => {
-        if (res && res.ok) {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(req, copy));
-        }
-        return res;
-      })
-      .catch(() =>
-        caches.open(CACHE).then(async (c) => (await c.match(req, { ignoreSearch: true })) || c.match('./index.html'))
-      )
-  );
+  if(req.method!=='GET'||req.headers.has('authorization')||req.cache==='no-store')return;
+  const url=new URL(req.url);
+  if(url.origin!==self.location.origin||!staticFiles.has(url.pathname))return;
+  if([...url.searchParams.keys()].some(k=>k!=='v'&&k!=='refresh'))return;
+  const key=url.origin+url.pathname;
+  e.respondWith((async()=>{
+    const cache=await caches.open(CACHE);
+    try{
+      const response=await Promise.race([fetch(req,{cache:'no-cache'}),timeout(4000)]);
+      if(response.ok&&!response.redirected&&!/no-store/i.test(response.headers.get('cache-control')||'')){
+        const copy=response.clone();
+        e.waitUntil(cache.put(key,copy).catch(()=>{}));
+      }
+      if(response.ok||response.status<500)return response;
+      return (await cache.match(key))||response;
+    }catch{
+      const cached=await cache.match(key);
+      if(cached)return cached;
+      return req.mode==='navigate'?(await cache.match('./index.html'))||Response.error():Response.error();
+    }
+  })());
 });
