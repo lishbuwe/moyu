@@ -397,3 +397,74 @@ test('前台阅读不影响待生成任务或其他分支，后台到达的消�
   s=await setHead('later');
   assert.equal(P.unreadMessages(s,account).length,1);
 });
+
+test('关闭图片后既不要求也不保存新图，旧图可恢复，关闭时禁止修改',async()=>{
+  s=await P.createPost(s,'red','月台',{pictures:[{caption:'雨棚'}]});
+  s=await P.updatePhone(s,b=>b.imageMode='off');
+  for(const app of ['red','moments','weibo']){
+    const req={app},scope=mobilePrompt(s,req);
+    assert.match(scope.task,/纯文字/);
+    assert.doesNotMatch(scope.task,/pictures|配图描述/);
+    const rows=parseMobile(s,req,scope,JSON.stringify({posts:[{by:account,text:'站台',pictures:['画面']}] }));
+    assert.deepEqual(rows[0].pictures,[]);
+  }
+  assert.throws(()=>P.setPicture(s,P.feed(s,'red')[0],0,{caption:'错误'}),/关闭/);
+  assert.throws(()=>P.createPost(s,'moments','旧站',{pictures:[{caption:'雨'}]}),/关闭/);
+  const dispose=await phone.render(root,{id:'book'});
+  try{
+    button('小红书').click();assert.ok(!root.querySelector('.ph-art'));
+    button('＋ 发布').click();assert.ok(!button('添加照片'));button('✕').click();
+    button('设置').click();await wait(()=>document.querySelector('[aria-label="本局图片"]'));
+    const mode=document.querySelector('[aria-label="本局图片"]');
+    assert.equal(mode.value,'off');mode.value='local';mode.onchange();assert.equal(button('配图连接').hidden,true);
+    button('保存').click();await wait(()=>root.querySelector('.ph-art'));
+    assert.equal(root.querySelector('.ph-art').textContent,'雨棚');
+    root.querySelector('.ph-tile').click();document.querySelector('.ph-photo').click();
+    assert.ok(button('本机照片'));assert.ok(!button('生成一张'));assert.ok(!button('配图连接'));
+    assert.equal(requests.length,0);
+    assert.equal(P.imageMode(await P.openPhone('book')),'local');
+  }finally{dispose();}
+});
+
+test('独立配图连接不替换正文密钥，不进备份；切换模式不删除配置',async()=>{
+  await db.del('kv','phone.image.local');
+  const dispose=await phone.render(root,{id:'book'});
+  try{
+    button('设置').click();await wait(()=>button('配图连接'));button('配图连接').click();
+    await wait(()=>document.querySelector('.sheet input[type=url]'));
+    const panel=[...document.querySelectorAll('.sheet')].at(-1);
+    panel.querySelector('[type=url]').value='https://pic.example/v1/images/generations';
+    panel.querySelector('[type=password]').value='picture-test-only';
+    panel.querySelector('input:not([type])').value='art-model';
+    button('保存',panel).click();await wait(()=>!panel.isConnected);
+    const mode=document.querySelector('[aria-label="本局图片"]');mode.value='off';mode.onchange();
+    button('保存').click();await wait(()=>!mode.isConnected);
+    assert.equal((await db.kvGet('phone.image.local')).token,'picture-test-only');
+    assert.equal((await db.get('connections','test')).apiKey,'mock-test-secret');
+    assert.doesNotMatch(JSON.stringify(await exportAll()),/picture-test-only|pic\.example/);
+    assert.equal(requests.length,0);
+  } finally{dispose();await db.del('kv','phone.image.local');}
+});
+
+test('让他们聊只追加群成员消息，不代玩家发言，不混入私聊，不自动同步',async()=>{
+  s=await P.updatePhone(s,b=>b.groups.push({id:room,name:'同车',members:[account,other]}));
+  s=await P.sendMessage(s,'wx',account,'私下商量');
+  s=await P.updatePhone(s,b=>b.events.push(P.event(s,'wx',s.contacts[0],{kind:'msg',room,text:'车来了',batch:'first'})));
+  assert.throws(()=>mobilePrompt(s,{...cfg,banter:true}),/群聊/);
+  const req={app:'wx',room,banter:true};
+  assert.throws(()=>parseMobile(s,req,mobilePrompt(s,req),JSON.stringify(reply)),/一人/);
+  const dispose=await phone.render(root,{id:'book'});
+  try{
+    [...root.querySelectorAll('.ph-line')].find(e=>e.textContent.includes('同车')).click();
+    response=JSON.stringify({messages:[{by:other,text:'还差两分钟'},{by:'me',text:'代替玩家'},{by:account,text:'等得及'}]});
+    root.querySelector('textarea').value='草稿';
+    root.querySelector('textarea').dispatchEvent(new Event('input'));
+    button('让他们聊').click();await wait(()=>requests.length&&!dispose.busy());
+    const sent=JSON.stringify(requests[0]);
+    assert.match(sent,/让群成员彼此接话/);assert.doesNotMatch(sent,/私下商量|草稿/);
+    s=await P.openPhone('book');
+    assert.deepEqual(P.thread(s,room).map(e=>e.text),['车来了','还差两分钟','等得及']);
+    assert.equal(root.querySelector('textarea').value,'草稿');
+    assert.equal(await P.phoneMaterial('book',s.path),'');
+  }finally{dispose();}
+});

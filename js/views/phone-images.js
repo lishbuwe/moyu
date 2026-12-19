@@ -12,13 +12,13 @@ function https(value) {
 }
 export async function imageSettings(){
   const cfg=await db.kvGet(key,{});
-  const s=sheet({title:'配图连接'});
+  const s=sheet({title:'配图连接 · 独立生图 API'});
   const provider=el('select',{},el('option',{value:'openai'},'OpenAI 兼容'),el('option',{value:'silicon'},'硅基流动兼容'));
   provider.value=cfg.provider||'openai';
   const url=el('input',{type:'url',value:cfg.url,placeholder:'https://…/v1/images/generations'});
   const token=el('input',{type:'password',autocomplete:'off',value:cfg.token});
   const model=el('input',{value:cfg.model,placeholder:'使用服务商提供的模型名'});
-  const status=el('div',{class:'hint'},'仅保存在本机，密钥不随备份导出。生成一张方图可能产生费用。');
+  const status=el('div',{class:'hint'},'本机各故事共用这套生图连接，密钥不随备份导出。生成一张方图可能产生费用。');
   s.body.append(field('接口格式',provider),field('完整生图地址',url),field('模型',model),field('API 密钥',token),status);
   s.foot.append(el('button',{class:'btn',onclick:async()=>{await db.del('kv',key);s.close();}},'清除'),
     el('button',{class:'btn primary',onclick:async()=>{
@@ -51,17 +51,21 @@ export async function requestPicture(cfg,prompt,signal){
   signal?.throwIfAborted();
   return compressPhoto(blob);
 }
-export function pictureEditor(pic,save,storyId) {
+export function pictureEditor(pic,save,storyId,mode) {
+  if(mode==='off')return;
+  const manual=mode==='manual';
   let ctrl=null,closed=false;
   const s=sheet({title:'查看与编辑配图',onClose:()=>{closed=true;ctrl?.abort();}});
   const ta=el('textarea',{rows:4,maxlength:1000});ta.value=pic.caption||'';
-  const preview=el('div'),status=el('div',{class:'hint'},'只发送描述文字。确认采用后，压缩图随故事备份。');
+  const preview=el('div'),status=el('div',{class:'hint'},(manual?'生图只发送描述文字。':'本局仅使用本机照片。')+'确认采用后，压缩图随故事备份。');
   let result=pic;
   function show(){preview.replaceChildren(...(validPhoto(result)?[el('img',{src:result.data,class:'mx-preview',alt:'配图预览'})]:[]));}
   show();
   const generate=el('button',{class:'btn small',onclick:async()=>{
+    if(!manual||closed)return;
     if(ctrl){ctrl.abort();return;}
     const cfg=await db.kvGet(key,null);
+    if(closed||ctrl)return;
     if(!cfg)return imageSettings();
     if(!ta.value.trim())return toast('请填写画面描述');
     if(!confirm('向 '+https(cfg.url).host+' 发送描述并生成一张图？可能产生费用。'))return;
@@ -82,6 +86,6 @@ export function pictureEditor(pic,save,storyId) {
   const accept=el('button',{class:'btn primary',onclick:async()=>{
     try{await save({...result,caption:ta.value.trim()});s.close();}catch(e){status.textContent=e.message;}
   }},'采用');
-  s.body.append(preview,field('画面描述',ta),status,el('div',{class:'ph-tools'},local,generate,el('button',{class:'chip',onclick:imageSettings},'设置')));
+  s.body.append(preview,field('画面描述',ta),status,el('div',{class:'ph-tools'},local,manual?generate:null,manual?el('button',{class:'chip',onclick:()=>imageSettings()},'配图连接'):null));
   s.foot.append(accept);
 }

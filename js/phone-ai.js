@@ -3,7 +3,7 @@ import { uid } from './util.js';
 import { getConnections,resolveConnection } from './state.js';
 import { pageRequest } from './memory-request.js';
 import { normalizeUsage,computeCost,recordUsage } from './cost.js';
-import { APPS,owner,thread,people,event,updatePhone,summary,comments,publicApp,feed,cut,recentScene } from './phone.js';
+import { APPS,owner,thread,people,event,updatePhone,summary,comments,publicApp,feed,cut,recentScene,imageMode } from './phone.js';
 
 export async function phoneConnection(story) {
   const id=await db.kvGet('phone.conn.'+story.id,'');
@@ -14,13 +14,15 @@ export async function phoneConnection(story) {
 }
 const sizeOf=(s,app)=>Math.min(8,Math.max(1,Math.floor(Number(s.book.counts[app])||3)));
 const history=rows=>rows.slice(-18).map(e=>summary(e)).join('\n').slice(-2900);
-export function mobilePrompt(s,{app='wx',room,post,topic='',incoming=false,regenerate=false,cast=[]}) {
+export function mobilePrompt(s,{app='wx',room,post,topic='',incoming=false,regenerate=false,cast=[],banter=false}) {
   const pub=publicApp(app);
   const self=owner(s,app);
   let actors=room?people(s,room):s.contacts.filter(c=>!c.hidden);
   if(post && (post.app!==app||!feed(s,app).includes(post))) throw Error('请重新选择原帖');
   if(post?.audience) actors=actors.filter(p=>post.audience.includes(p.id));
   if(cast.length) actors=actors.filter(p=>cast.includes(p.id));
+  if(banter && (app!=='wx'||!room||regenerate||incoming||actors.length<2||!s.book.groups.some(g=>g.id===room)))
+    throw Error('请选择至少有两名角色的微信群聊');
   if(!actors.length && (!pub || room || cast.length)) throw Error('没有可参与的联系人');
   if(!room && !cast.length && actors.length>20){
     const offset=s.events.length%actors.length;
@@ -54,6 +56,7 @@ export function mobilePrompt(s,{app='wx',room,post,topic='',incoming=false,regen
       return (q?'[引用 '+summary(q).slice(0,150)+'] ':'')+summary(e);
     }).join('\n').slice(-3500);
     task=[actors.length>1?'群聊，允许成员互相接话，不必人人发言。':'私聊。',
+      banter?'让群成员彼此接话。至少两名不同成员参与，围绕他们自己的近况或群内话题聊几句，不必提及玩家，不要求玩家回应。没有新的玩家消息，不可虚构玩家发言。':
       incoming?'主动给玩家发一条有来由的消息，留给玩家接话。':regenerate?'另写上一组回复，原回复仅供去重。':'回应玩家最后发出的消息。',
       '只用所列角色 id。格式 {"messages":[{"by":"角色id","text":"一条消息"}]}，1 至 5 条。',
       '本会话\n'+transcript].join('\n');
@@ -62,11 +65,12 @@ export function mobilePrompt(s,{app='wx',room,post,topic='',incoming=false,regen
       '{"comments":[{"by":"角色id","text":"评论","reply":"要回复的评论id，可省略"}],"likes":["角色id"]}',
       '原帖 '+summary(post),'可见评论 '+comments(s,post).slice(-12).map(c=>c.id+' '+summary(c)).join('\n')].join('\n');
   } else {
-    task=['写 '+count+' 条新动态，配图写画面描述。每帖可带几条不同人的简短评论。',
-      app==='red'?'小红书，第一人称生活笔记，标题和正文分行，给出 1 至 4 张配图描述。':
-      app==='weibo'?'微博广场，包含 #话题#、短评和不同立场。':'朋友圈，以日常照片、小事和朋友间的对话为主。',
+    const illustrated=imageMode(s)!=='off';
+    task=['写 '+count+' 条新动态。每帖可带几条不同人的简短评论。'+(illustrated?'配图写画面描述。':'只写纯文字，不附图片、占位符或画面描述。'),
+      app==='red'?'小红书，第一人称生活笔记，标题和正文分行。'+(illustrated?'给出 1 至 4 张配图描述。':''):
+      app==='weibo'?'微博广场，包含 #话题#、短评和不同立场。':'朋友圈，以生活小事和朋友间的对话为主。',
       topic?'只围绕这个话题 '+cut(topic,60):'',
-      '{"posts":[{"by":"角色id","text":"正文","pictures":["画面"],"comments":[{"by":"角色id","text":"评论"}]}]}',
+      '{"posts":[{"by":"角色id","text":"正文",'+(illustrated?'"pictures":["画面"],':'')+'"comments":[{"by":"角色id","text":"评论"}]}]}',
       '避免重复以下可见动态\n'+history(feed(s,app).filter(e=>!e.audience).slice(0,6))].join('\n');
   }
   if(pub&&!room&&!cast.length) task+='\n可以加入陌生网友，使用 {"name":"原创网名","text":"内容"}，不使用玩家昵称。';
@@ -101,6 +105,7 @@ export function parseMobile(s,request,scope,text) {
   if(room) {
     const batch=uid();
     for(const row of array(packet.messages).slice(0,6)) make(row,{kind:'msg',room,batch});
+    if(request.banter && new Set(out.map(e=>e.by)).size<2) throw Error('群里只有一人回应，未写入，可再试一次');
   } else if(post) {
     for(const row of array(packet.comments).slice(0,12))
       make(row,{kind:'comment',post:post.id,reply:comments(s,post).find(c=>c.id===row.reply)?.id});
@@ -111,7 +116,7 @@ export function parseMobile(s,request,scope,text) {
     let n=0;
     for(const row of array(packet.posts)) {
       if(n===scope.count) break;
-      const pictures=array(row?.pictures).map(t=>cut(t,320)).filter(Boolean).slice(0,4).map(caption=>({caption}));
+      const pictures=imageMode(s)==='off'?[]:array(row?.pictures).map(t=>cut(t,320)).filter(Boolean).slice(0,4).map(caption=>({caption}));
       const p=make(row,{kind:'post',pictures});
       if(!p) continue;
       n++;

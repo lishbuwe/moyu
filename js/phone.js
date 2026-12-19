@@ -6,6 +6,8 @@ import { parseReply } from './parse.js';
 import { applyCardState,latestCheckpoint } from './prompt.js';
 
 export const APPS={wx:'微信',moments:'朋友圈',weibo:'微博',red:'小红书'};
+// 未设置的老存档保留原先的手动入口。密钥始终独立于故事。
+export const imageMode=s=>['off','local','manual'].includes(s.book.imageMode)?s.book.imageMode:'manual';
 export const publicApp=app=>app==='weibo'||app==='red';
 export const cut=(s,n=1000)=>typeof s==='string'?s.trim().slice(0,n):'';
 const empty=storyId=>({v:1,storyId,rev:0,contacts:[],groups:[],accounts:[],active:'me',events:[],links:[],counts:{},read:{}});
@@ -107,6 +109,7 @@ export function sendMessage(s,app,room,text,quote) {
   return updatePhone(s,b=>b.events.push(event(s,app,owner(s,app),{kind:'msg',room,text,quote:prev?.id})));
 }
 export function setPicture(s,post,index,picture) {
+  if(imageMode(s)==='off') throw Error('本局已关闭图片');
   if(!feed(s,post.app).includes(post)||!Number.isInteger(index)||index<0||index>3||index>(post.pictures?.length||0))
     throw Error('配图位置已变动，请重新打开');
   return updatePhone(s,b=>{
@@ -116,6 +119,7 @@ export function setPicture(s,post,index,picture) {
   });
 }
 export function createPost(s,app,text,{audience,pictures=[],repost}={}) {
+  if(imageMode(s)==='off' && pictures.length) throw Error('本局已关闭图片');
   if(app==='wx') throw Error('请选择发布平台');
   if(app==='moments' && audience?.some(id=>!s.contacts.some(c=>c.id===id&&!c.hidden))) throw Error('请重新选择可见对象');
   const ref=feed(s,app).find(e=>e.id===repost);

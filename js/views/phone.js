@@ -2,7 +2,7 @@ import { el,toast,uid,sheet,menu,promptText,ago,autoGrow,pickRawFile } from '../
 import { go,getConnections,connLabel } from '../state.js';
 import { db } from '../db.js';
 import { compressPhoto,validPhoto } from '../vision.js';
-import { APPS,publicApp,openPhone,updatePhone,who,label,owner,thread,feed,roomName,summary,
+import { APPS,imageMode,publicApp,openPhone,updatePhone,who,label,owner,thread,feed,roomName,summary,
   sendMessage,createPost,comments,respond,reactions,toggle,topics,visibility,syncPreview,syncPhone,unsyncPhone,setPicture,unreadMessages,markSeen } from '../phone.js';
 import { generateMobile } from '../phone-ai.js';
 import { pictureEditor, imageSettings } from './phone-images.js';
@@ -221,12 +221,15 @@ export async function render(root,{id}) {
     sendBtn.disabled=!!loading;
     const last=rows.at(-1);
     const action=last?.batch?'重新生成':last?'让对方回复':'让对方先说';
+    const group=app==='wx' && state.book.groups.some(g=>g.id===room&&g.members.length>=2);
+    const banter=group?btn('让他们聊',()=>generate({app,room,banter:true})):null;
+    if(banter)banter.disabled=!!loading;
     shell.append(div('composer',q?btn('取消引用 · '+summary(q).slice(0,26),()=>{quote='';draw();}):
-      btn(action,async()=>{
+      div('ph-row',banter,(!group||last)?btn(action,async()=>{
         guard();
         if(last?.batch&&!confirm('重写最后一组回复？原回复仍保留在备份中。'))return;
         await generate({app,room,incoming:!last,regenerate:!!last?.batch});
-      }),div('ph-compose',ta,sendBtn)));
+      }):null),div('ph-compose',ta,sendBtn)));
     autoGrow(ta,.22);
   }
   async function switchAccount(){
@@ -260,7 +263,7 @@ export async function render(root,{id}) {
     if(!posts.length)body.append(div('empty',filter||stars?'没有符合条件的动态':'还没有动态。写一条，或让角色们更新近况。'));
     for(const p of posts.slice(0,limit)){
       if(app==='red'){
-        const cover=p.pictures?.[0];
+        const cover=imageMode(state)!=='off'&&p.pictures?.[0];
         grid.append(btn([cover?art(cover):null,div('ph-excerpt',p.text),hint(p.name+' · ♡ '+reactions(state,p).size)],()=>detail(p.id),'ph-tile'));
       } else grid.append(postCard(p));
     }
@@ -295,22 +298,22 @@ export async function render(root,{id}) {
     const card=div('ph-post',div('ph-row',avatar(p.name),div('ph-grow',el('strong',{text:p.name}),
       hint('第 '+p.chapter+' 章 · '+visibility(state,p)+' · '+ago(p.at)))),
       div('ph-copy',p.text),ref?div('ph-quote',summary(ref)):null);
-    if(p.pictures?.length)card.append(div('ph-gallery',...p.pictures.map((pic,i)=>btn(art(pic),()=>{
+    if(imageMode(state)!=='off'&&p.pictures?.length)card.append(div('ph-gallery',...p.pictures.map((pic,i)=>btn(art(pic),()=>{
       guard();close?.();
       pictureEditor(pic,async result=>{
         await save(setPicture(state,p,i,result));
         if(close)detail(p.id);
-      },id);
+      },id,imageMode(state));
     },'ph-photo'))));
     const toolbar=div('ph-tools',btn((liked.has(me.id)?'♥ ':'♡ ')+liked.size,()=>react('like')),
       btn('评论 '+list.length,()=>reply()),btn('角色回应',()=>{close?.();return generate({app,post:p});}));
     if(publicApp(p.app))toolbar.append(btn(starred?'已收藏':'收藏',()=>react('star')),
       btn('转发 '+feed(state,p.app).filter(e=>e.repost===p.id).length,()=>{close?.();postEditor(p);}));
-    if(!p.pictures?.length && p.by===me.id)toolbar.append(btn('配图',()=>{
+    if(imageMode(state)!=='off'&&!p.pictures?.length && p.by===me.id)toolbar.append(btn('配图',()=>{
       guard();close?.();pictureEditor({caption:p.text.slice(0,320)},async result=>{
         await save(setPicture(state,p,0,result));
         if(close)detail(p.id);
-      },id);
+      },id,imageMode(state));
     }));
     card.append(toolbar);
     if(liked.size)card.append(hint('喜欢 · '+[...liked].map(id=>who(state,id)?.name||'网友').join('、')));
@@ -331,12 +334,13 @@ export async function render(root,{id}) {
     const options=div('card',...choices.map(c=>c.box));options.hidden=true;
     selected.input.onchange=()=>{options.hidden=!selected.input.checked;};
     if(ref)s.body.append(div('ph-quote',summary(ref)));
-    s.body.append(hint('当前身份 · '+owner(state,app).name),div('field',ta),tray,
+    s.body.append(hint('当前身份 · '+owner(state,app).name),div('field',ta));
+    if(imageMode(state)!=='off')s.body.append(tray,
       btn('添加照片',async()=>{
         if(images.length>=4)return toast('最多 4 张照片');
         const file=await pickRawFile('image/*');
         if(file){images.push(await compressPhoto(file));redraw();}
-      }),hint('照片只在手机中展示，模型仅收到帖子文字。点发布后的配图可生成新图。'));
+      }),hint('照片只在手机中展示，模型仅收到帖子文字。'+(imageMode(state)==='manual'?'点发布后的配图可手动生图。':'')));
     if(app==='moments')s.body.append(selected.box,options);
     s.foot.append(btn('发布',async()=>{
       const audience=selected.input.checked?people.filter((_,i)=>choices[i].input.checked).map(c=>c.id):undefined;
@@ -391,10 +395,25 @@ export async function render(root,{id}) {
       hint('只有发送、要求回复或生成动态时才调用模型。私聊按会话读取消息和相关角色卡，公开社区仅用公开资料。'),
       scene.box,hint('关闭后仍会使用本局角色卡。微博和小红书的马甲独立于微信。'));
     if(app!=='wx')s.body.append(div('field',el('label',{},APPS[app]+'每次生成条数（1–8）'),count));
-    s.body.append(div('ph-tools',btn('配图连接',imageSettings),btn('重新读取本局',()=>{s.close();return reload();})));
+    const mode=el('select',{'aria-label':'本局图片'},
+      el('option',{value:'off'},'关闭图片'),
+      el('option',{value:'local'},'仅本机照片'),
+      el('option',{value:'manual'},'本机照片＋手动生图'));
+    mode.value=imageMode(state);
+    const note=hint(''),configure=btn('配图连接',()=>imageSettings());
+    mode.onchange=()=>{
+      configure.hidden=mode.value!=='manual';
+      configure.style.display=configure.hidden?'none':'';
+      note.textContent=mode.value==='off'?'只显示文字，不生成配图描述。旧图和连接会保留。':
+        mode.value==='local'?'可选本机照片、查看已有配图和描述，不会调用生图接口。':
+        '生图使用本机独立 API。点开配图并逐张确认后才会调用，不使用正文或手机对话密钥。';
+    };
+    mode.onchange();
+    s.body.append(div('field',el('label',{},'本局图片'),mode),note,
+      div('ph-tools',configure,btn('重新读取本局',()=>{s.close();return reload();})));
     s.foot.append(btn('保存',async()=>{
       if(!Number.isInteger(+count.value)||+count.value<1||+count.value>8)return toast('请填 1 至 8 的整数');
-      await save(updatePhone(state,b=>{b.useScene=scene.input.checked;b.counts[app]=+count.value;}));
+      await save(updatePhone(state,b=>{b.imageMode=mode.value;b.useScene=scene.input.checked;b.counts[app]=+count.value;}));
       await db.kvSet('phone.conn.'+id,select.value);s.close();
     },'btn primary'));
   }
