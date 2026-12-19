@@ -1,5 +1,6 @@
 // 墨游 · 角色：照老版的“登场人物”卡片；点开看全部，编辑在弹出层里
 
+import { showJournal } from './journal.js';
 import { openGuest } from './guest-editor.js';
 import { forgetPermit, validateGuestName } from '../guests.js';
 import { db } from '../db.js';
@@ -132,6 +133,7 @@ export async function render(root, { id }) {
         ...[forbidN ? el('span', { class: 'tag', text: `性格与底线 ${forbidN} 条` }) : null,
           voiceN ? el('span', { class: 'tag', text: `原话锚 ${voiceN} 句` }) : null].filter(Boolean),
         el('span', { style: { flex: 1 } }),
+        el('button', { class: 'chip', onclick:()=>showJournal(id,c).catch(e=>toast(e.message)) }, '手账'),
         el('button', { class: 'npc-more', onclick: toggle }, isOpen ? '收起' : '展开全部')));
   }
 

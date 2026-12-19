@@ -5,10 +5,10 @@ import { chapterRows,readBranch } from './guests.js';
 import { parseReply } from './parse.js';
 import { applyCardState,latestCheckpoint } from './prompt.js';
 
-export const APPS={wx:'微信',moments:'朋友圈',weibo:'微博',red:'小红书'};
+export const APPS={wx:'微信',moments:'朋友圈',weibo:'微博',red:'小红书',forum:'论坛'};
 // 未设置的老存档保留原先的手动入口。密钥始终独立于故事。
 export const imageMode=s=>['off','local','manual'].includes(s.book.imageMode)?s.book.imageMode:'manual';
-export const publicApp=app=>app==='weibo'||app==='red';
+export const publicApp=app=>app==='weibo'||app==='red'||app==='forum';
 export const cut=(s,n=1000)=>typeof s==='string'?s.trim().slice(0,n):'';
 const empty=storyId=>({v:1,storyId,rev:0,contacts:[],groups:[],accounts:[],active:'me',events:[],links:[],counts:{},read:{}});
 function timeline(path) {
@@ -82,11 +82,46 @@ export async function updatePhone(state,edit,signal) {
 }
 export const who=(s,id)=>s.accounts.find(p=>p.id===id)||s.contacts.find(p=>p.id===id);
 export const label=p=>p?.alias||p?.name||'未知联系人';
-export const owner=(s,app)=>publicApp(app)?s.active:s.accounts[0];
-export const thread=(s,room,app='wx')=>s.events.filter(e=>e.kind==='msg'&&e.room===room&&e.app===app&&e.owner===owner(s,app).id);
+export const owner=(s,app)=>app==='forum'&&s.active.id==='me'?{id:'me',name:'匿名旅人'}:publicApp(app)?s.active:s.accounts[0];
+export const availableGroups=s=>s.book.groups.filter(g=>!g.anchor||s.anchors.has(g.anchor));
+export const observer=(s,room)=>!!s.book.groups.find(g=>g.id===room)?.readerOnly;
+export const relationship=(s,room)=>s.events.findLast(e=>e.kind==='mode'&&e.room===room)||{mode:'story',lane:''};
+export const canSync=(s,e)=>['msg','post','comment'].includes(e.kind)&&!e.readerOnly&&!e.lane&&!observer(s,e.room);
+export function setRelationship(s,room,mode,note=''){
+  if(!s.contacts.some(c=>c.id===room&&!c.hidden)||!['story','stranger','custom'].includes(mode))throw Error('请选择微信联系人和关系');
+  note=mode==='custom'?cut(note,500):'';
+  if(mode==='custom'&&!note)throw Error('请写下你们的关系');
+  const prev=s.events.findLast(e=>e.kind==='mode'&&e.room===room&&e.mode===mode&&e.note===note);
+  const lane=mode==='story'?'':prev?.lane||uid();
+  return updatePhone(s,b=>b.events.push({id:uid(),app:'wx',kind:'mode',anchor:s.anchor,room,mode,note,lane}));
+}
+export function createGroup(s,name,members,readerOnly=false){
+  name=cut(name,36);
+  if(!name||members.length<2||new Set(members).size!==members.length||
+    members.some(id=>!s.contacts.some(p=>p.id===id&&!p.hidden)))throw Error('请输入群聊名称，选择至少两位不同的联系人');
+  return updatePhone(s,b=>b.groups.push({id:'group:'+uid(),name,members,readerOnly,anchor:s.anchor}));
+}
+export function forumName(id){
+  let n=7;
+  for(const c of id)n=(n*31+c.codePointAt(0))>>>0;
+  return ['雾灯','迟夏','半糖','不晚','晚风','青瓷','余温','晴窗'][n%8]+String(100+Math.floor(n/8)%900);
+}
+export const forumBrief=s=>s.events.findLast(e=>e.kind==='brief')?.text||'';
+export function setForumBrief(s,text){
+  return updatePhone(s,b=>b.events.push({kind:'brief',id:uid(),app:'forum',anchor:s.anchor,text:cut(text,800)}));
+}
+export function startTopic(s,title,text){
+  title=cut(title,72);
+  if(!title)throw Error('请填写标题');
+  return updatePhone(s,b=>b.events.push(event(s,'forum',owner(s,'forum'),{kind:'post',title,text})));
+}
+export function thread(s,room,app='wx'){
+  const lane=app==='wx'?relationship(s,room).lane:'';
+  return s.events.filter(e=>e.kind==='msg'&&e.room===room&&e.app===app&&e.owner===owner(s,app).id&&(e.lane||'')===lane);
+}
 export const feed=(s,app)=>s.events.filter(e=>e.kind==='post'&&e.app===app).reverse();
 export function people(s,room) {
-  const group=s.book.groups.find(g=>g.id===room);
+  const group=availableGroups(s).find(g=>g.id===room);
   const ids=group?group.members:[room];
   const list=s.contacts.filter(c=>ids.includes(c.id)&&!c.hidden);
   if(list.length!==ids.length) throw Error('联系人缺失或已隐藏，请先恢复联系人');
@@ -95,15 +130,24 @@ export function people(s,room) {
 export function roomName(s,room) {
   return s.book.groups.find(g=>g.id===room)?.name || label(who(s,room));
 }
-export const summary=e=>e.name+'：'+e.text;
+export const summary=e=>e.name+'：'+(e.title?'《'+e.title+'》':'')+e.text;
 export function event(s,app,author,fields) {
   if(!Object.hasOwn(APPS,app)||!author?.id||!author?.name) throw Error('缺少账号');
   const text=cut(fields.text,4000);
   if(!text) throw Error('请填写内容');
+  if(fields.kind==='msg'&&app==='wx'){
+    if(observer(s,fields.room)){
+      if(!people(s,fields.room).some(p=>p.id===author.id))throw Error('旁观群仅限群成员发言');
+      fields={...fields,readerOnly:true};
+    }
+    const lane=relationship(s,fields.room).lane;
+    if(lane)fields={...fields,lane};
+  }
   return {...fields,app,id:uid(),at:Date.now(),anchor:s.anchor,chapter:s.chapter,owner:owner(s,app).id,
     by:author.id,name:author.name,text};
 }
 export function sendMessage(s,app,room,text,quote) {
+  if(observer(s,room))throw Error('旁观群不能发送消息');
   people(s,room);
   const prev=thread(s,room,app).find(e=>e.id===quote);
   return updatePhone(s,b=>b.events.push(event(s,app,owner(s,app),{kind:'msg',room,text,quote:prev?.id})));
@@ -155,6 +199,7 @@ export function visibility(s,post) {
   return post.audience.length?'仅 '+post.audience.map(id=>who(s,id)?.name||'原好友').join('、')+' 和本人可见':'仅自己可见';
 }
 export function subject(s,e) {
+  if(e.app==='forum')return '世界论坛 · 网名发言，猜测和传闻未经证实，勿推断真实身份';
   if(e.kind==='msg') {
     const g=s.book.groups.find(g=>g.id===e.room);
     return APPS[e.app]+' · '+(g?'群聊「'+g.name+'」成员 '+g.members.map(id=>who(s,id)?.name||'原成员').join('、'):'私聊 '+(who(s,e.room)?.name||'原联系人'))+' 与 '+(who(s,e.owner)?.name||'我');
@@ -163,7 +208,7 @@ export function subject(s,e) {
   return APPS[e.app]+' · '+visibility(s,post||e);
 }
 export function syncPreview(s,ids) {
-  const rows=s.events.filter(e=>ids.includes(e.id)&&['msg','post','comment'].includes(e.kind));
+  const rows=s.events.filter(e=>ids.includes(e.id)&&canSync(s,e));
   if(!rows.length||rows.length!==ids.length||rows.length>20) throw Error('请选择当前分支的 1 至 20 条记录');
   return rows.map(e=>'〔'+subject(s,e)+'〕'+summary(e)).join('\n');
 }

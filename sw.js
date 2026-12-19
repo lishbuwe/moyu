@@ -2,7 +2,7 @@
 // 只缓存本站的页面文件；API 请求一律不经过缓存。
 // 先向服务器核验最新文件，取不到再用离线缓存；安装时绕过 HTTP 旧缓存。
 const CACHE_PREFIX = 'moyu-v';
-const CACHE = CACHE_PREFIX + '0.6.16.75';
+const CACHE = CACHE_PREFIX + '0.6.16.76';
 const ASSETS = [
   './',
   './index.html',
@@ -40,6 +40,7 @@ const ASSETS = [
   './js/phone.js',
   './js/phone-ai.js',
   './js/views/phone.js',
+  './js/views/journal.js',
   './js/views/phone-images.js',
   './js/cloud.js',
   './js/parse.js',

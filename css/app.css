@@ -659,3 +659,24 @@ button { background: transparent; }
   .ph-dock .is-on { background:var(--accent-soft); }
   .ph .hint,.ph .sub { color:var(--text2); }
 }
+
+/* 世界论坛和读者手账沿用阅读主题。 */
+.ph[data-app=forum] .ph-lead .hint { white-space:pre-wrap; overflow-wrap:anywhere; }
+.forum-topic,.forum-floor { display:block; text-align:left; width:100%; border:0; border-bottom:1px solid var(--line); padding:16px 3px; overflow-wrap:anywhere; }
+.forum-title { display:block; font:600 18px/1.55 var(--read-font); margin:0 0 6px; overflow-wrap:anywhere; }
+.forum-topic .ph-excerpt { font-size:15px; color:var(--text2); font-weight:400; -webkit-line-clamp:2; }
+.forum-floor .ph-copy { margin-top:5px; }
+.ph[data-app=forum] .composer .btn {flex:1;}
+.ph[data-app=forum] .ph-tools {flex-wrap:wrap;}
+.ph[data-app=forum] .chip { max-width:100%; text-overflow:ellipsis; overflow:hidden; }
+.ph[data-app=wx] .composer .ph-tools { padding:0 0 4px; width:min(100%,640px); margin:auto; }
+.ph[data-app=wx] .ph-body>.ph-tools:first-child {gap:5px;flex-wrap:wrap;}
+.ph[data-app=wx] .ph-body>.ph-tools:first-child .chip {padding:6px 8px;}
+.journal-leaf { background:var(--card); border:1px solid var(--line); border-radius:5px 15px 15px 5px; padding:20px; margin:12px 0; font:16px/1.85 var(--read-font); overflow-wrap:anywhere; }
+.journal-mark,.journal-line strong { font:600 13px/1.6 system-ui; color:var(--dialogue); letter-spacing:.06em; }
+.journal-leaf h3 { font-size:19px; line-height:1.6; margin:9px 0 16px; }
+.journal-line { display:grid; grid-template-columns:4.7em 1fr; align-items:baseline; padding:8px 0; border-top:1px solid var(--line); white-space:pre-wrap; }
+.journal-thought { display:block; background:var(--accent-soft); border:0; padding:12px 16px; margin:10px 0; border-radius:10px; }
+.journal-thought div { margin-top:5px; }
+.journal-meter { display:flex; align-items:center; gap:10px; font:13px/1.8 system-ui; color:var(--text2); }
+.journal-meter progress { min-width:0; width:0; flex:1; height:8px; accent-color:var(--accent); }

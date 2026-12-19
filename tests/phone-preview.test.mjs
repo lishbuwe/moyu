@@ -468,3 +468,114 @@ test('让他们聊只追加群成员消息，不代玩家发言，不混入私�
     assert.equal(await P.phoneMaterial('book',s.path),'');
   }finally{dispose();}
 });
+
+const J=await import('../js/views/journal.js');
+test('旁观群拒绝玩家加入、引用与同步；没有真实会话和局外人串入',async()=>{
+  s=await P.sendMessage(s,'wx',account,'我的私聊');
+  s=await P.createGroup(s,'夜班',[account,other],true);
+  const id=s.book.groups.at(-1).id;
+  assert.throws(()=>P.sendMessage(s,'wx',id,'乱入'),/旁观群/);
+  assert.throws(()=>P.createGroup(s,'外人',['me',other],true),/不同/);
+  assert.throws(()=>mobilePrompt(s,{app:'wx',room:id}),/旁观/);
+  response=JSON.stringify({messages:[{by:account,text:'私下计划'},{by:other,text:'晚一点'},{by:'me',text:'乱入'}]});
+  s=await generateMobile(s,{app:'wx',room:id,banter:true});
+  assert.doesNotMatch(JSON.stringify(requests[0]),/我的私聊|玩家账号/);
+  const rows=P.thread(s,id);assert.equal(rows.length,2);
+  assert.throws(()=>P.syncPhone(s,[rows[0].id],'私下计划'),/请选择/);
+  assert.doesNotMatch(mobilePrompt(s,cfg).task,/私下计划/);
+  const dispose=await phone.render(root,{id:'book'});
+  try{
+    assert.doesNotMatch(root.textContent,/夜班|晚一点/);
+    button('旁观群').click();root.querySelector('.ph-line').click();
+    assert.ok(button('继续旁观'));assert.ok(!button('同步'));assert.ok(!root.querySelector('textarea'));
+    button('‹').click();button('同步').click();await wait(()=>document.querySelector('.sheet'));
+    assert.doesNotMatch(document.querySelector('.sheet').textContent,/私下计划|晚一点/);
+  }finally{dispose();}
+  s=await setHead('else');assert.equal(P.availableGroups(s).length,0);
+  assert.throws(()=>P.people(s,id),/缺失/);
+});
+
+test('初见模式不发送私密角色档、世界和私聊，切换自定义及原关系时分别恢复记录',async()=>{
+  s=await P.sendMessage(s,'wx',account,'已经订婚');
+  s=await P.setRelationship(s,account,'stranger');
+  assert.equal(P.thread(s,account).length,0);
+  const stranger=mobilePrompt(s,cfg);
+  assert.match(stranger.system,/陌生人模式/);assert.match(stranger.system,/摄影师/);
+  assert.doesNotMatch(stranger.system+stranger.task,/病历|已经订婚|隐秘计划|车窗/);
+  s=await P.sendMessage(s,'wx',account,'初见',s.events[0].id);
+  assert.equal(s.events.at(-1).quote,undefined);
+  assert.throws(()=>P.syncPreview(s,[s.events.at(-1).id]),/请选择/);
+  s=await P.setRelationship(s,account,'custom','合租室友');
+  assert.match(mobilePrompt(s,cfg).system,/合租室友/);assert.equal(P.thread(s,account).length,0);
+  s=await P.sendMessage(s,'wx',account,'交房租');
+  s=await P.setRelationship(s,account,'story');
+  assert.deepEqual(P.thread(s,account).map(e=>e.text),['已经订婚']);
+  s=await P.setRelationship(s,account,'stranger');
+  assert.deepEqual(P.thread(s,account).map(e=>e.text),['初见']);
+  s=await setHead('else');assert.equal(P.relationship(s,account).mode,'story');
+});
+
+test('论坛只用公开设定，发帖回帖、楼层引用和马甲独立，匿名同步不泄露角色身份',async()=>{
+  s=await P.sendMessage(s,'wx',account,'私下商量');
+  s=await P.setForumBrief(s,'北门即将改建');
+  response=JSON.stringify({posts:[{by:'u0',title:'北门还开吗',text:'几点关门？',comments:[{name:'游客',text:'九点'},{by:'u1',reply:1,text:'多谢'},{name:'匿名旅人',text:'冒名'}]}]});
+  s=await generateMobile(s,{app:'forum'});
+  assert.doesNotMatch(JSON.stringify(requests),/方言|陆遥|阿桐|病历|私下商量|隐秘计划|车窗/);
+  assert.match(JSON.stringify(requests),/北门即将改建/);
+  const current=()=>P.feed(s,'forum')[0];
+  const list=()=>P.comments(s,current());
+  assert.equal(list().length,2);assert.equal(list()[1].reply,list()[0].id);
+  assert.equal(current().name,P.forumName(account));
+  s=await P.respond(s,current(),'问一下',list()[0].id);assert.equal(list().at(-1).name,'匿名旅人');
+  s=await P.updatePhone(s,b=>{b.accounts.push({id:'mask:m',name:'小云'});b.active='mask:m';});
+  s=await P.respond(s,current(),'谢谢');assert.equal(list().at(-1).name,'小云');
+  response=JSON.stringify({comments:[{by:'u0',reply:4,text:'已解决'}]});
+  s=await generateMobile(s,{app:'forum',post:current()});
+  assert.equal(list().at(-1).reply,list()[3].id);
+  const ids=[current().id,list().at(-1).id],preview=P.syncPreview(s,ids);
+  assert.doesNotMatch(preview,/陆遥|阿桐|方言/);assert.match(preview,/未经证实/);
+  assert.equal(await P.phoneMaterial('book',s.path),'');
+  s=await P.startTopic(s,'问路','车站怎么走');assert.equal(current().name,'小云');
+  s=await setHead('else');assert.equal(P.feed(s,'forum').length,0);assert.equal(P.forumBrief(s),'');
+});
+
+test('手账按角色与断点分页，恢复备份后仍在，不进入其他人的提示词或剧情同步',async()=>{
+  s=await P.sendMessage(s,'wx',account,'私聊秘密');
+  response=JSON.stringify({moment:'北门',thought:'内心独白',care:'忘带伞',careLevel:72,sincerityLevel:200});
+  s=await J.writeJournal(s,account);
+  const first=J.journalPages(s,account)[0];
+  assert.equal(first.page.careLevel,72);assert.equal(first.page.sincerityLevel,undefined);
+  assert.doesNotMatch(JSON.stringify(requests[0]),/私聊秘密|私下的秘密/);
+  assert.throws(()=>P.syncPreview(s,[first.id]),/请选择/);
+  assert.doesNotMatch(JSON.stringify(J.journalPrompt(s,other)),/内心独白/);
+  assert.doesNotMatch(JSON.stringify(mobilePrompt(s,cfg)),/内心独白/);
+  s=await setHead('later');
+  response=JSON.stringify({moment:'东门',thought:'第二页'});
+  s=await J.writeJournal(s,account);
+  const saved=await exportStory('book');
+  s=await setHead('chapter');assert.equal(J.journalPages(s,account).length,1);
+  s=await setHead('else');assert.equal(J.journalPages(s,account).length,0);
+  await importData(saved);s=await P.openPhone('book');
+  assert.equal(J.journalPages(s,account).length,2);
+  assert.equal(await P.phoneMaterial('book',s.path),'');
+  await J.showJournal('book',s.story.cards[0]);assert.match(document.body.textContent,/第二页/);
+  button('前一页').click();assert.match(document.body.textContent,/内心独白/);
+  response='{}';await assert.rejects(J.writeJournal(s,account),/不完整/);
+});
+
+test('论坛界面可发帖、生成回复、回到列表后搜索楼层',async()=>{
+  const dispose=await phone.render(root,{id:'book'});
+  try{
+    button('论坛').click();button('＋ 发帖').click();
+    document.querySelector('.sheet input').value='求助';
+    document.querySelector('.sheet textarea').value='有人吗';
+    button('发表').click();await wait(()=>button('继续盖楼'));
+    response=JSON.stringify({comments:[{name:'游客',text:'在北门等你'}]});
+    button('继续盖楼').click();await wait(()=>root.querySelector('.forum-floor'));
+    button('全部话题').click();root.querySelector('input').value='北门';button('搜索').click();
+    assert.equal(root.querySelectorAll('.forum-topic').length,1);
+    root.querySelector('.forum-topic').click();button('回复').click();
+    document.querySelector('.sheet textarea').value='好';button('确定').click();
+    await wait(()=>root.querySelector('.ph-quote'));assert.match(root.textContent,/回复 1 楼/);
+  }finally{dispose();}
+});

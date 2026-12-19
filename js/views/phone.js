@@ -2,7 +2,7 @@ import { el,toast,uid,sheet,menu,promptText,ago,autoGrow,pickRawFile } from '../
 import { go,getConnections,connLabel } from '../state.js';
 import { db } from '../db.js';
 import { compressPhoto,validPhoto } from '../vision.js';
-import { APPS,imageMode,publicApp,openPhone,updatePhone,who,label,owner,thread,feed,roomName,summary,
+import { APPS,imageMode,publicApp,availableGroups,observer,relationship,canSync,setRelationship,createGroup,forumName,forumBrief,setForumBrief,startTopic,openPhone,updatePhone,who,label,owner,thread,feed,roomName,summary,
   sendMessage,createPost,comments,respond,reactions,toggle,topics,visibility,syncPreview,syncPhone,unsyncPhone,setPicture,unreadMessages,markSeen } from '../phone.js';
 import { generateMobile } from '../phone-ai.js';
 import { pictureEditor, imageSettings } from './phone-images.js';
@@ -41,6 +41,7 @@ export async function render(root,{id}) {
   let state;
   try {state=await openPhone(id);} catch(e){toast(e.message);go('');return;}
   let app='wx',room='',quote='',filter='',stars=false,tab='chats',limit=30;
+  let topicId='',forumLimit=40;
   let loading=null,disposed=false,refreshing=false;
   const idle=new Set();
   const shell=div('view ph');
@@ -71,7 +72,7 @@ export async function render(root,{id}) {
       loading=null;draw(true);idle.forEach(fn=>fn());
     }
   }
-  const roomKey=(key)=>JSON.stringify([app,owner(state,app).id,key]);
+  const roomKey=(key)=>JSON.stringify([app,owner(state,app).id,key,app==='wx'?relationship(state,key).lane:'']);
   const acknowledged=new Set();
   function unread(key) {
     return unreadMessages(state,key,app).filter(e=>!acknowledged.has(e.id)).length;
@@ -94,18 +95,23 @@ export async function render(root,{id}) {
   function enter(key){room=key;quote='';limit=60;draw(true);}
   function draw(reset=false){
     if(disposed)return;
+    if(room&&app==='wx'&&!availableGroups(state).some(g=>g.id===room)&&!state.contacts.some(c=>c.id===room)){room='';quote='';}
     const previous=shell.querySelector('.ph-scroll')?.scrollTop||0;
     const input=shell.querySelector('textarea');
     const selection=input && document.activeElement===input?[input.selectionStart,input.selectionEnd]:null;
     const title=room?roomName(state,room):APPS[app];
     const person=owner(state,app);
-    const top=div('topbar',btn('‹',room?leaveRoom:back,'icon-btn'),div('title',title,
-      div('sub',state.story.title+' · '+(state.chapter?'第 '+state.chapter+' 章':'开场前')+' · '+person.name)),
-      btn('同步',syncPanel),btn('设置',settings));
+    const watching=room&&observer(state,room);
+    const alternate=room&&app==='wx'&&relationship(state,room).lane;
+    if(topicId&&!feed(state,'forum').some(p=>p.id===topicId))topicId='';
+    const exit=()=>{topicId='';draw(true);};
+    const top=div('topbar',btn('‹',room?leaveRoom:topicId?exit:back,'icon-btn'),div('title',title,
+      div('sub',watching?'读者旁观 · 主角不在群内':state.story.title+' · '+(state.chapter?'第 '+state.chapter+' 章':'开场前')+' · '+person.name)),
+      watching||alternate?null:btn('同步',syncPanel),btn('设置',settings));
     const scroll=div('scroll ph-scroll'),body=div('ph-body');
     scroll.append(body);
     const dock=div('ph-dock',...Object.entries(APPS).map(([key,name])=>btn(name,()=>{
-      app=key;room='';filter='';stars=false;tab='chats';limit=30;draw(true);
+      app=key;room='';topicId='';filter='';stars=false;tab='chats';limit=30;draw(true);
     },key===app?'is-on':'')));
     shell.dataset.app=app;
     shell.replaceChildren(top);
@@ -114,6 +120,7 @@ export async function render(root,{id}) {
     shell.append(scroll);
     if(room) chat(body);
     else if(app==='wx') directory(body);
+    else if(app==='forum')forum(body);
     else community(body);
     scroll.scrollTop=reset?(room?scroll.scrollHeight:0):previous;
     const next=shell.querySelector('textarea');
@@ -124,12 +131,24 @@ export async function render(root,{id}) {
     if(room)requestAnimationFrame(()=>{if(reset)scroll.scrollTop=scroll.scrollHeight;rememberVisible();});
   }
   function directory(body){
-    const groups=state.book.groups;
+    const groups=availableGroups(state).filter(g=>!!g.readerOnly===(tab==='watch'));
     const all=[...contacts().map(c=>c.id),...groups.map(g=>g.id)];
-    const chats=all.map(k=>({k,last:thread(state,k).at(-1)})).filter(x=>x.last).sort((a,b)=>b.last.at-a.last.at);
+    const chats=all.map(k=>({k,last:thread(state,k).at(-1),rel:relationship(state,k)})).filter(x=>x.last||x.rel.lane).sort((a,b)=>(b.last?.at||0)-(a.last?.at||0));
     body.append(div('ph-tools',
       btn('消息',()=>{tab='chats';draw(true);},tab==='chats'?'chip on':'chip'),
       btn('通讯录',()=>{tab='people';draw(true);},tab==='people'?'chip on':'chip'),
+      btn('旁观群',()=>{tab='watch';draw(true);},tab==='watch'?'chip on':'chip'),
+      btn(tab==='watch'?'＋ 旁观群':'＋ 群聊',()=>newGroup(tab==='watch'))));
+    if(tab==='watch'){
+      body.append(hint('你以读者身份旁观。主角不在群内，不能发言，消息不会同步到正文。'));
+      if(!groups.length)body.append(div('empty','选择至少两名角色，看看他们私下聊些什么。'));
+      for(const g of groups){
+        const last=thread(state,g.id).at(-1);
+        body.append(line(g.name,last?summary(last):g.members.map(k=>label(who(state,k))).join('、'),()=>enter(g.id),unread(g.id)));
+      }
+      return;
+    }
+    if(tab==='chats')body.append(div('ph-tools',
       btn('主动来信',async()=>{
         guard();
         const key=await menu('想收到谁的消息？',[{key:'any',label:'随机一位'},...contacts().map(c=>({key:c.id,label:label(c)}))]);
@@ -137,16 +156,9 @@ export async function render(root,{id}) {
         const target=key==='any'?contacts()[Math.floor(Math.random()*contacts().length)]?.id:key;
         if(!target)return toast('请先添加联系人');
         tab='chats';await generate({app:'wx',room:target,incoming:true});
-      }),btn('＋ 群聊',()=>choosePeople('新群聊',contacts(),async members=>{
-        guard();
-        const name=await promptText({title:'群聊名称',multiline:false});
-        if(!name?.trim())return;
-        const key='group:'+uid();
-        state=await updatePhone(state,b=>b.groups.push({id:key,name:name.trim().slice(0,36),members}));
-        enter(key);
-      },2))));
+      })));
     if(tab==='chats' && chats.length){
-      body.append(...chats.map(({k,last})=>line(roomName(state,k),summary(last),()=>enter(k),unread(k))));return;
+      body.append(...chats.map(({k,last,rel})=>line(roomName(state,k)+(rel.lane?(rel.mode==='custom'?' · 自定义':' · 陌生人'):''),last?summary(last):'开始新的对话',()=>enter(k),unread(k))));return;
     }
     if(tab==='chats')body.append(div('ph-lead',el('strong',{},'写第一条消息'),hint('选择联系人开始聊天，或让对方先发来消息。')));
     body.append(div('ph-tools',btn('＋ 联系人',()=>addIdentity(false)),btn('管理备注和隐藏',editContacts)));
@@ -154,15 +166,38 @@ export async function render(root,{id}) {
     for(const c of contacts())body.append(line(label(c),c.alias?c.name:c.card?.guest?'客串 · '+c.card.guest.title:c.card?'来自本局角色卡':'手机联系人',()=>enter(c.id)));
     if(!contacts().length)body.append(hint('可以添加手机联系人，也可以在角色页建立角色卡。'));
   }
+  function newGroup(watch){
+    guard();
+    choosePeople(watch?'旁观群 · 选择成员':'新群聊',contacts(),async members=>{
+      guard();
+      const name=await promptText({title:watch?'旁观群名称':'群聊名称',multiline:false});
+      if(!name?.trim())return;
+      state=await createGroup(state,name,members,watch);
+      tab=watch?'watch':'chats';
+      enter(state.book.groups.at(-1).id);
+    },2);
+  }
+  async function changeRelation(){
+    guard();
+    const old=relationship(state,room);
+    const mode=await menu('私聊关系',[
+      {key:'story',label:'沿用剧情',hint:'恢复原对话，可手动同步到正文'},
+      {key:'stranger',label:'陌生人',hint:'只用角色公开资料和这段初识记录'},
+      {key:'custom',label:'自定义关系',hint:'每种设定单独保留，陌生人和自定义私聊不进正文'}]);
+    if(!mode)return;
+    const note=mode==='custom'?await promptText({title:'你们是什么关系？',value:state.events.findLast(e=>e.kind==='mode'&&e.room===room&&e.mode==='custom')?.note||'',hint:'写下双方知道的事、称呼与距离，最多 500 字。'}):'';
+    if(note===null||mode===old.mode&&note===old.note)return;
+    state=await setRelationship(state,room,mode,note);quote='';draw(true);
+  }
   async function addIdentity(account) {
     guard();
     const s=sheet({title:account?'新建马甲':'添加联系人'});
     const name=el('input',{placeholder:'昵称',maxlength:25});
     const bio=el('textarea',{rows:4,placeholder:account?'公开简介，留空也可以':'性格、身份和你们的关系'});
-    s.body.append(div('field',name),div('field',bio),hint(account?'只用于微博和小红书，切换马甲后私信分开。':'手机联系人不会自动加入正文角色卡。'));
+    s.body.append(div('field',name),div('field',bio),hint(account?'用于论坛、微博和小红书，切换马甲后私信分开。':'手机联系人不会自动加入正文角色卡。'));
     s.foot.append(btn('保存',async()=>{
       const text=name.value.trim();if(!text)return toast('先填昵称');
-      if(state.accounts.concat(state.contacts).some(c=>c.name===text))return toast('昵称重复，请换一个');
+      if(state.accounts.concat(state.contacts).some(c=>c.name===text)||text==='匿名旅人'||state.contacts.some(c=>forumName(c.id)===text))return toast('昵称重复，请换一个');
       const p={id:(account?'mask:':'local:')+uid(),name:text,bio:bio.value.trim().slice(0,800)};
       await save(updatePhone(state,b=>{
         if(account){b.accounts.push(p);b.active=p.id;}else b.contacts.push(p);
@@ -187,15 +222,23 @@ export async function render(root,{id}) {
   }
   function chat(body){
     const rows=thread(state,room,app),key=JSON.stringify([id,state.anchor,roomKey(room)]),me=owner(state,app);
+    const watching=observer(state,room);
     const q=rows.find(x=>x.id===quote);
+    if(watching)body.append(hint(peopleNames()+' · 仅供读者查看'));
+    function peopleNames(){return state.book.groups.find(g=>g.id===room).members.map(k=>label(who(state,k))).join('、');}
     if(rows.length>limit)body.append(btn('看更早的消息',()=>{limit+=60;draw();}));
-    if(!rows.length)body.append(div('empty','从这里开始聊天'));
+    if(!rows.length)body.append(div('empty',watching?'让他们先开个头。':'从这里开始聊天'));
     for(const e of rows.slice(-limit)){
       const saved=rows.find(x=>x.id===e.quote);
       body.append(div('ph-msg'+(e.by===me.id?' own':''),avatar(e.name),
-        div('ph-stack',hint(e.name+' · '+ago(e.at)),btn([saved?div('ph-quote',summary(saved)):null,e.text],()=>{
+        div('ph-stack',hint(e.name+' · '+ago(e.at)),watching?div('ph-bubble',e.text):btn([saved?div('ph-quote',summary(saved)):null,e.text],()=>{
           quote=e.id;draw();shell.querySelector('textarea')?.focus();
         },'ph-bubble'))));
+    }
+    if(watching){
+      const next=btn(rows.length?'继续旁观':'让他们聊',()=>generate({app,room,banter:true}),'btn primary block');
+      next.disabled=!!loading;
+      shell.append(div('composer',next));return;
     }
     const ta=el('textarea',{rows:1,placeholder:'写消息…',maxlength:4000});
     ta.value=drafts.get(key)||'';
@@ -222,10 +265,12 @@ export async function render(root,{id}) {
     const last=rows.at(-1);
     const action=last?.batch?'重新生成':last?'让对方回复':'让对方先说';
     const group=app==='wx' && state.book.groups.some(g=>g.id===room&&g.members.length>=2);
+    const rel=relationship(state,room);
+    const modeBtn=app==='wx'&&!group?btn('关系 · '+({stranger:'陌生人',custom:'自定义',story:'沿用剧情'}[rel.mode]),changeRelation):null;
     const banter=group?btn('让他们聊',()=>generate({app,room,banter:true})):null;
     if(banter)banter.disabled=!!loading;
     shell.append(div('composer',q?btn('取消引用 · '+summary(q).slice(0,26),()=>{quote='';draw();}):
-      div('ph-row',banter,(!group||last)?btn(action,async()=>{
+      div('ph-tools',modeBtn,banter,(!group||last)?btn(action,async()=>{
         guard();
         if(last?.batch&&!confirm('重写最后一组回复？原回复仍保留在备份中。'))return;
         await generate({app,room,incoming:!last,regenerate:!!last?.batch});
@@ -237,6 +282,72 @@ export async function render(root,{id}) {
     const id=await menu('社区账号',[...state.accounts.map(p=>({key:p.id,label:p.name+(p.id===state.active.id?' ✓':'')})),{key:'new',label:'＋ 新建马甲'}]);
     if(id==='new')return addIdentity(true);
     if(id)await save(updatePhone(state,b=>{b.active=id;}),true);
+  }
+  function forum(body){
+    const me=owner(state,'forum'),posts=feed(state,'forum');
+    const open=p=>{topicId=p.id;forumLimit=40;draw(true);};
+    const star=p=>reactions(state,p,'star').has(me.id);
+    const follow=async(p,ref)=>{
+      guard();
+      const text=await promptText({title:ref?'回复 '+ref.name:'跟帖',hint:'以「'+me.name+'」的网名发言'});
+      if(!text?.trim())return;
+      forumLimit=comments(state,p).length+1;
+      await save(respond(state,p,text,ref?.id));bottom();
+    };
+    function bottom(){if(topicId&&app==='forum'){const sc=shell.querySelector('.ph-scroll');sc.scrollTop=sc.scrollHeight;}}
+    if(topicId){
+      const p=posts.find(x=>x.id===topicId),list=comments(state,p);
+      body.append(btn('全部话题',()=>{topicId='';draw(true);},'ph-tag'),
+        div('ph-post',el('h3',{class:'forum-title'},p.title),hint('楼主 · '+p.name+' · 第 '+p.chapter+' 章'),
+          div('ph-copy',p.text),
+          div('ph-tools',btn(star(p)?'取消收藏':'收藏',()=>save(toggle(state,p,'star'))),
+            btn('换马甲',switchAccount),hint('当前 · '+me.name))));
+      const floors=new Map(list.map((c,i)=>[c.id,i+1]));
+      if(list.length>forumLimit)body.append(btn('查看更早楼层',()=>{forumLimit+=40;draw();}));
+      for(const c of list.slice(-forumLimit)){
+        const n=floors.get(c.id),parent=floors.get(c.reply);
+        body.append(div('forum-floor',
+          div('ph-row',el('strong',{class:'ph-grow'},c.name+(c.by===p.by?' · 楼主':'')),hint(n+' 楼'),btn('回复',()=>follow(p,c),'ph-tag')),
+          parent?div('ph-quote','回复 '+parent+' 楼 · '+summary(list[parent-1]).slice(0,140)):null,
+          div('ph-copy',c.text)));
+      }
+      shell.append(div('composer',div('ph-compose',btn('我来跟帖',()=>follow(p),'btn'),
+        btn('继续盖楼',async()=>{await generate({app:'forum',post:p});if(topicId===p.id)bottom();},'btn primary'))));
+      return;
+    }
+    const write=()=>{
+      guard();
+      const s=sheet({title:'发表新帖'}),title=el('input',{placeholder:'标题',maxlength:72}),
+        text=el('textarea',{placeholder:'说说发生了什么…',rows:6,maxlength:4000});
+      s.body.append(hint('发帖网名 · '+me.name),div('field',title),div('field',text));
+      s.foot.append(btn('发表',async()=>{
+        state=await startTopic(state,title.value,text.value);s.close();filter='';stars=false;open(feed(state,'forum')[0]);
+      },'btn primary'));
+    };
+    const intro=async()=>{
+      guard();
+      const text=await promptText({title:'论坛公开介绍',value:forumBrief(state),hint:'写下本世界的公开背景、场所或近期大事，最多 800 字。生成话题时不会读取正文或私聊。'});
+      if(text!==null)await save(setForumBrief(state,text));
+    };
+    body.append(div('ph-lead',el('strong',{},'世界论坛'),hint(forumBrief(state)||'添加公开介绍，让话题贴合本局世界。')),
+      div('ph-tools',btn('＋ 发帖',write,'chip on'),btn('生成话题',async()=>{stars=false;await generate({app:'forum',topic:filter});}),btn('公开介绍',intro),btn('指定楼主',()=>choosePeople('选择匿名发帖的角色',contacts(),cast=>{stars=false;return generate({app:'forum',cast,topic:filter});}))),
+      div('ph-tools',btn('马甲 · '+me.name,switchAccount),btn(stars?'所有帖子':'我的收藏',()=>{stars=!stars;draw(true);})));
+    const q=el('input',{type:'search',value:filter,placeholder:'搜标题、网名、楼内回复'});
+    const search=()=>{filter=q.value.trim();limit=30;draw(true);};
+    q.onkeydown=e=>{if(e.key==='Enter')search();};
+    body.append(div('ph-compose',q,btn('搜索',search),filter?btn('清空',()=>{filter='';draw(true);}):null));
+    const threads=new Map(posts.map(p=>[p.id,[]]));
+    for(const c of state.events)if(c.kind==='comment')threads.get(c.post)?.push(c);
+    const shown=posts.filter(p=>(!stars||star(p))&&(!filter||[p,...threads.get(p.id)].some(e=>summary(e).toLowerCase().includes(filter.toLowerCase()))));
+    const latest=p=>threads.get(p.id).at(-1)||p;
+    shown.sort((a,b)=>latest(b).at-latest(a).at);
+    for(const p of shown.slice(0,limit)){
+      const list=threads.get(p.id);
+      body.append(btn([el('strong',{class:'forum-title'},p.title),div('ph-excerpt',p.text),
+        hint(p.name+' · '+list.length+' 条回复 · '+ago(latest(p).at))],()=>open(p),'forum-topic'));
+    }
+    if(!shown.length)body.append(div('empty',stars||filter?'没有找到话题':'还没有帖子，发一帖或让大家开个话题。'));
+    if(shown.length>limit)body.append(btn('更多话题',()=>{limit+=30;draw();}));
   }
   function community(body){
     const pub=publicApp(app);
@@ -354,7 +465,7 @@ export async function render(root,{id}) {
     const s=sheet({title:'同步到正文'});
     const links=state.links.filter(l=>!l.removed);
     const taken=new Set(links.flatMap(l=>l.ids));
-    const selectable=state.events.filter(e=>['msg','post','comment'].includes(e.kind)&&!taken.has(e.id)&&
+    const selectable=state.events.filter(e=>canSync(state,e)&&(!topicId||e.id===topicId||e.post===topicId)&&!taken.has(e.id)&&
       (room?e.room===room&&e.app===app&&e.owner===owner(state,app).id:e.app===app&&(e.kind!=='msg'||e.owner===owner(state,app).id))).reverse();
     s.body.append(hint('仅发送你确认的文字，原章节不变。下轮正文优先携带最近约 1800 字同步内容。取消同步只影响后续请求。'));
     if(links.length)s.body.append(el('details',{class:'card'},el('summary',{},'本线已同步 · '+links.length),
