@@ -1,12 +1,18 @@
+import {carryMarks,indexOrigins} from '../memory-links.js';
+import { plotState, liveDirections, correction, setPlot } from '../plot.js';
+import { openPlot } from './plot.js';
+import { phoneArchive, editChapterText } from '../phone.js';
 // 墨游 · 游玩页
 
+import { appendGuestQuotes } from '../guests.js';
+import { enrich, describeEvidence } from '../evidence.js';
 import { db, exportStory } from '../db.js';
 import { thoughtPanel, el, uid, toast, menu, promptText, sheet, saveFile, autoGrow, insertAtCursor, approxTokens } from '../util.js';
 import { resolveConnection, getConnections, connLabel, getPrefs, go, getModules, setCurrentStory, getGlobalMemo, watchStory } from '../state.js';
 import { streamWithRetry, ApiError } from '../api.js';
 import { cancelRelayJob } from '../relay.js';
-import { buildContext, inputBudgetChars, CONTINUE_MSG, rewriteMsg, selectExtras, splitNames, latestCheckpoint } from '../prompt.js';
-import { migrateCheckpoints } from '../structured-memory.js';
+import { branchCards,buildContext, inputBudgetChars, CONTINUE_MSG, rewriteMsg, selectExtras, splitNames, latestCheckpoint } from '../prompt.js';
+import { migrateCheckpoints, withCorrection } from '../structured-memory.js';
 import { pendingChapters, runArchivist, archiveRecovery, archivingNow } from '../memory.js';
 import { archiveConn, DEFAULT_EVERY } from './memory.js';
 import { getDiscussion, newDiscussion, saveDiscussion } from '../discuss.js';
@@ -29,6 +35,10 @@ function danmuName(name, colored) {
   return label;
 }
 
+// 离开正文后，回到同一故事同一断点才恢复输入。草稿仅在本次页面会话中保留。
+const playDrafts = new Map();
+export function hasPlayDrafts(){return playDrafts.size>0;}
+if (typeof window !== 'undefined') window.addEventListener('moyu:story-deleted',e=>playDrafts.delete(e.detail?.id));
 export async function render(root, { id }) {
   const story = await db.get('stories', id);
   if (!story) { toast('找不到这个故事'); setCurrentStory(null); go(''); return; }
@@ -46,7 +56,7 @@ export async function render(root, { id }) {
   }
 
   const st = {
-    streaming: null, director: '', ooc: false, conn: await resolveConnection(story), lastCtx: null, lastCtxNodeId: null, pendingFrame: 0,
+    streaming: null, ooc: false, conn: await resolveConnection(story), lastCtx: null, lastCtxNodeId: null, pendingFrame: 0,
     pick: null,      // 正在“选一段往后重写”的回复 id
     undoHead: null,  // 回退前的位置，用来撤销
     modules: await getModules(),
@@ -107,11 +117,35 @@ export async function render(root, { id }) {
     } catch { story.danmu = before; }
     finally { chipDanmu.disabled = false; updateComposer(); }
   } });
+  const nextAnchor = () => headPath().findLast(n=>!isOoc(n))?.id || null;
+  const nextDirection = () => story.nextDirections?.find(d=>d.anchor === nextAnchor())?.text || '';
+  function setNext(anchor, text) {
+    story.nextDirections = (story.nextDirections || []).filter(d=>d.anchor !== anchor);
+    if (text.trim()) story.nextDirections.push({anchor,text:text.trim()});
+  }
+  async function saveNext(text, anchor = nextAnchor()) {
+    if (anchor !== nextAnchor()) { toast('章节已变化，请重新打开'); return; }
+    const before = story.nextDirections;
+    setNext(anchor,text);
+    try { await db.put('stories',story); }
+    catch { story.nextDirections = before; return; }
+    switchInput(false);
+    updateComposer();
+  }
   const chipCont = el('button', { class: 'chip', onclick: () => send('continue', '') }, '继续');
+  const drafts = { play: '', ooc: '' };
+  function switchInput(on) {
+    if (on === st.ooc) return;
+    drafts[st.ooc ? 'ooc' : 'play'] = ta.value;
+    st.ooc = on;
+    ta.value = drafts[on ? 'ooc' : 'play'];
+    fit();
+    updateComposer();
+  }
   const chipOoc = el('button', { class: 'chip', onclick: () => {
-    st.ooc = !st.ooc; updateComposer(); if (st.ooc) ta.focus();
+    switchInput(!st.ooc); if (st.ooc) ta.focus();
   } }, '出戏');
-  const chipDir = el('button', { class: 'chip', onclick: () => editDirector() }, '导演');
+  const chipDir = el('button', { class: 'chip', onclick: () => managePlot() }, '导演');
   const chipMem = el('button', { class: 'chip', onclick: () => go('memory/' + encodeURIComponent(story.id)) }, '记忆');
   const statusRow = el('div', { class: 'status-row' });
   const composer = el('div', { class: 'composer' },
@@ -119,6 +153,11 @@ export async function render(root, { id }) {
     el('div', { class: 'bar' }, chipDanmu, chipOoc, chipDir, chipMem, el('span', { class: 'spacer' }), chipCont),
     el('div', { class: 'inrow' }, el('div', { class: 'input-shell' }, ta, chipQuote), sendBtn)
   );
+  const savedDraft=playDrafts.get(id);
+  if(savedDraft?.head===story.headId && savedDraft) {
+    ta.value=savedDraft.text;st.ooc=savedDraft.ooc;Object.assign(drafts,savedDraft.drafts);
+  }
+  playDrafts.delete(id);
   const fit = autoGrow(ta);
   ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); onSend(); } });
 
@@ -146,17 +185,20 @@ export async function render(root, { id }) {
     chipOoc.disabled = !started || busy;
     chipOoc.classList.toggle('on', st.ooc);
     chipOoc.setAttribute('aria-pressed', String(st.ooc));
-    chipDir.classList.toggle('on', !!st.director.trim());
+    const count = liveDirections(plotState(story,headPath())).length;
+    chipDir.textContent = count ? '导演·' + count : '导演';
+    chipDir.classList.toggle('on', !!nextDirection().trim() || !!count);
+    chipDir.disabled = busy;
     sendBtn.textContent = busy ? '停止' : (started ? '发送' : '开始');
     sendBtn.classList.toggle('stop', busy);
     statusRow.replaceChildren(...[
       st.lastCtxNodeId === story.headId && st.lastCtx?.info.coreOmitted ? el('div', {class:'status',text:'上轮核心记忆有 '+st.lastCtx.info.coreOmitted+' 条未带入'}) : null,
       st.ooc ? el('div', { class: 'status ooc' },
         el('span', { class: 'lbl', text: '出戏：这一句是场外话，不推进剧情' }),
-        el('button', { 'aria-label': '关掉出戏', onclick: () => { st.ooc = false; updateComposer(); } }, '✕')) : null,
-      st.director.trim() ? el('div', { class: 'status' },
-        el('span', { class: 'lbl', onclick: () => editDirector(), text: '导演：' + st.director.trim() }),
-        el('button', { 'aria-label': '清除导演指令', onclick: () => { st.director = ''; updateComposer(); } }, '✕')) : null,
+        el('button', { 'aria-label': '关掉出戏', onclick: () => { switchInput(false); } }, '✕')) : null,
+      nextDirection().trim() ? el('div', { class: 'status' },
+        el('span', { class: 'lbl', onclick: () => editDirector(), text: '导演：' + nextDirection().trim() }),
+        el('button', { 'aria-label': '清除导演指令', onclick: () => saveNext('') }, '✕')) : null,
       (() => {
         const a = st.archiving || archivingNow(story.id);
         st.extShown = !st.archiving && !!a;
@@ -174,7 +216,7 @@ export async function render(root, { id }) {
     ].filter(Boolean));
     ta.classList.toggle('ooc', st.ooc);
     ta.placeholder = !started ? '写下开场…' : st.ooc ? '输入场外消息…' : '动作或心理，台词加“引号”';
-    chipCont.style.display = started ? '' : 'none';
+    chipCont.style.display = started && !st.ooc ? '' : 'none';
     chipCont.disabled = busy;
     chipCont.style.opacity = busy ? .45 : 1;
   }
@@ -236,7 +278,7 @@ export async function render(root, { id }) {
     const box = el('div', { class: 'options' });
     options.forEach((option, index) => box.append(el('button', {
       onclick: () => {
-        st.ooc = false;
+        switchInput(false);
         ta.value += (ta.value && !ta.value.endsWith('\n') ? '\n' : '') + option;
         fit();
         updateComposer();
@@ -257,15 +299,19 @@ export async function render(root, { id }) {
       if (!live && n.text?.trim()) box.append(el('div', { class: 'row end' }, versionCtl(n), moreBtn(() => replyMenu(n, { isLast }))));
       if (isLast && !live && n.text?.trim() && n.status !== 'error') {
         const question = nodes.get(n.parentId)?.text || '';
-        const exchange = [question, n.text].filter(Boolean).join('\n');
-        box.append(el('div', { class: 'row' },
-          el('button', { class: 'btn small', onclick: () => editDirector([st.director, exchange].filter(Boolean).join('\n')) }, '下一章采用'),
+        const exchange = [question, stripReasoning(n.text)].filter(Boolean).join('\n');
+        const fix = correction(headPath());
+        box.append(el('div', { class: 'ooc-actions' },
+          fix && !n.relayJob ? el('button', {class:'btn small primary',onclick:()=>rewriteFromOoc(n)}, '重写本章') : null,
+          el('button', { class: 'btn small', onclick: () => editDirector([nextDirection(), exchange].filter(Boolean).join('\n')) }, '下一章采用'),
+          el('button',{class:'btn small',onclick:()=>{switchInput(true);ta.focus();}},'继续出戏'),
+          el('button', {class:'btn small',onclick:()=>managePlot(question)}, '持续引导'),
           el('button', { class: 'btn small', onclick: async () => {
             const id = 'ooc-' + n.id;
             if (!await getDiscussion(id)) {
               const d = newDiscussion(story.id, question.slice(0, 32) || '出戏讨论');
               d.id = id;
-              d.messages = [{ role: 'user', content: question }, { role: 'assistant', content: n.text }];
+              d.messages = fix ? fix.talk.map(x => ({role:x.role, content:x.text})) : [{ role: 'user', content: question }, { role: 'assistant', content: n.text }];
               await saveDiscussion(d);
             }
             go('discuss/' + encodeURIComponent(id));
@@ -351,8 +397,8 @@ export async function render(root, { id }) {
       let opts = parseReply(r.text).options;
       if (!opts.length) opts = r.text.split('\n').map((l) => l.trim()).filter((l) => l && !/选\s*项/.test(l));
       if (!opts.length) { toast('没补上，可以再试一次'); return; }
-      n.text = n.text.trimEnd() + '\n\n【选项】\n' + opts.map((o, i) => `${optionLabel(i)}. ${o}`).join('\n');
-      await db.put('nodes', n).catch(() => {});
+      editChapterText(pathTo(n.id),n,n.text.trimEnd() + '\n\n【选项】\n' + opts.map((o, i) => `${optionLabel(i)}. ${o}`).join('\n'));
+      await db.put('nodes', n);
     } catch (e) {
       if (e?.kind !== 'aborted') toast('补选项失败：' + (e?.message || e), 3500);
     } finally {
@@ -381,7 +427,7 @@ export async function render(root, { id }) {
     if (!hasText && n.status === 'error') {
       tools.append(el('button', { class: 'btn small primary', onclick: () => retry(n) }, '重试'));
     } else {
-      tools.append(el('button', { class: 'btn small', onclick: () => regenerate(n) }, '重写这轮'));
+      tools.append(el('button', { class: 'btn small', onclick: () => regenerate(n) }, isOoc(n) ? '重新回答出戏' : '重写这轮'));
       if (hasText && (!isOoc(n) || n.status === 'partial' || n.error)) {
         const needsContinue = n.status === 'partial' || n.error || n.flagged;
         tools.append(el('button', { class: 'btn small' + (needsContinue ? ' primary' : ''), onclick: () => cont(n) }, '续写'));
@@ -478,7 +524,7 @@ export async function render(root, { id }) {
     finally { st.sending = false; }
   }
 
-  function composerTurn(kind, text, director = st.director, inputFormat = 'quoted') {
+  function composerTurn(kind, text, director = nextDirection(), inputFormat = 'quoted') {
     return { role: 'user', kind, text: text.trim(), director: kind === 'ooc' ? '' : director.trim(),
       ...(kind === 'play' && inputFormat ? { inputFormat } : {}) };
   }
@@ -492,10 +538,16 @@ export async function render(root, { id }) {
     touch(u);
     nodes.set(u.id, u);
     try { await db.put('nodes', u); } catch { nodes.delete(u.id); return; }
+    if (parentId === undefined && kind !== 'ooc' && nextDirection()) setNext(nextAnchor(),'');
     story.headId = u.id;
     st.undoHead = null;
     await saveStory();
-    if (parentId === undefined) { ta.value = ''; fit(); if (kind !== 'ooc') st.director = ''; st.ooc = false; }
+    if (parentId === undefined && kind !== 'continue') {
+      playDrafts.delete(id);
+      ta.value = '';
+      switchInput(false);
+      fit();
+    }
     await generate(u);
   }
 
@@ -528,7 +580,7 @@ export async function render(root, { id }) {
       if (!jobs) idleCbs.forEach((f) => { try { f(); } catch {} });
     }
   }
-  async function generateInner(userNode, { reuse = null, continueNode = null, extraDirector = '', rewriteNote = null, resumeJob = null } = {}) {
+  async function generateInner(userNode, { previous=null, reuse = null, continueNode = null, extraDirector = '', correctionNote = '', carry = [], rewriteNote = null, resumeJob = null } = {}) {
     if (st.streaming) return;
     st.conn = await resolveConnection(story);
     const saved = resumeJob && reuse?.relayContext;
@@ -538,6 +590,9 @@ export async function render(root, { id }) {
     if (continueNode) a = continueNode;
     else if (reuse) { a = reuse; if (!resumeJob) a.text = ''; }
     else a = { id: uid(), storyId: story.id, parentId: userNode.id, role: 'assistant', kind: userNode.kind === 'ooc' ? 'ooc' : 'play', text: '', createdAt: Date.now() };
+    if(previous)carryMarks(previous,a,!!continueNode);
+    if (correctionNote) a.correctionNote = correctionNote;
+    if (carry.length) setPlot(story, carry, a.id);
     const base = stripReasoning(saved ? saved.base || '' : continueNode ? (a.text || '') : '',{streaming:true});
     const previousText = stripReasoning(a.text,{streaming:true});
     const continuation = saved ? saved.continuation : !!continueNode;
@@ -558,7 +613,9 @@ export async function render(root, { id }) {
     const continuationMessages = continueNode && base.trim()
       ? [{ role: 'assistant', content: base }, { role: 'user', content: rewriteNote != null ? rewriteMsg(rewriteNote) : CONTINUE_MSG }]
       : [];
-    const ctx = buildContext(story, pathTo(a.parentId), { showThought: getPrefs().showThought, budgetChars, modules: st.modules, extra: extraDirector || '', globalMemo: st.globalMemo, continuationMessages });
+    const inputPath=pathTo(a.parentId);
+    const phone=resumeJob||isOoc(a)?'':await phoneArchive(story.id,inputPath);
+    const ctx = buildContext(story, inputPath, { phone, plotNode:a, correctionNote:a.correctionNote || '', showThought: getPrefs().showThought, budgetChars, modules: st.modules, extra: extraDirector || '', globalMemo: st.globalMemo, continuationMessages });
     ctx.info.historyChars = ctx.messages.reduce((sum, m) => sum + m.content.length, 0);
     ctx.info.totalChars = ctx.system.length + ctx.info.historyChars;
     const freshRecall = (ctx.info.continuity?.automatic || []).filter((hit) => hit.fresh)
@@ -587,7 +644,18 @@ export async function render(root, { id }) {
           hint: `已裁剪可选内容，仍超出 ${(ctx.info.totalChars-budgetChars).toLocaleString()} 字（预算 ${budgetChars.toLocaleString()} 字）。占用最多的是${largest.join('、')}。可在故事设定或角色页精简对应内容，或在设置 → 连接中提高输入预算。`,
         });
       }
+      if (!resumeJob && !continueNode && !reuse && !isOoc(a)) {
+        const path = pathTo(a.parentId);
+        const scene = path.findLast(n => n.role === 'assistant' && !isOoc(n) && n.text);
+        const query = [userNode.text, userNode.director, extraDirector, rewriteNote,
+          scene && parseReply(scene.text).body.slice(-200)].filter(Boolean).join(' ');
+        await appendGuestQuotes(story,ctx,query,budgetChars,ctrl.signal).catch(()=>{});
+        await enrich({ story, ctx, path, query, writer: conn, budget: budgetChars, signal: ctrl.signal })
+          .catch(() => { ctx.info.evidence = { status: '暂不可用，沿用原有资料' }; });
+        if (ctrl.signal.aborted) throw new ApiError('aborted', '已停止');
+      }
       const r = await streamWithRetry(conn, {
+        backgroundRetry: !isOoc(a),
         collectThought: !!getPrefs().showThought, system: ctx.system, cachePrefix: ctx.cachePrefix, messages: ctx.messages, signal: ctrl.signal,
         onCacheCreate: (data) => {
           const n = Number(data.usageMetadata?.totalTokenCount) || 0;
@@ -634,7 +702,7 @@ export async function render(root, { id }) {
       if (pendingRelay) {
         a.status = 'streaming';
         autoResume = err.kind === 'relay_network';
-        a.error = { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成。恢复网络后会自动接回，也可以点“接回后台生成”；完成后 30 分钟内可以取回。' };
+        a.error = { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成。恢复网络后会自动接回，也可以点“接回后台生成”；保留时间取决于转发服务器版本。' };
       } else if (err.kind === 'aborted') {
         a.stopped = hasText;
         a.status = hasText ? 'partial' : 'error';
@@ -721,11 +789,34 @@ export async function render(root, { id }) {
 
   const laterChapters = (n) => chapterCount(pathTo(leafOf(n).id)) - chapterCount(pathTo(n.id));
 
+  async function rewriteFromOoc(n) {
+    const path = headPath();
+    if (jobs || st.sending || st.streaming || path.at(-1)?.id !== n.id || path.some(x=>x.relayJob)) return;
+    const fix = correction(path);
+    if (!fix) return;
+    const chapter = fix.chapter;
+    let user = nodes.get(chapter.parentId);
+    // 导入的章节可能没有对应的玩家输入。生成独立分支，不给原稿补写历史。
+    if (user?.role !== 'user' || isOoc(user)) {
+      user = { id:uid(), storyId:id, parentId:chapter.parentId || null, role:'user',
+        kind:chapter.parentId ? 'continue' : 'start', text:'', createdAt:Date.now() };
+      st.sending = true;
+      try { await db.put('nodes',user); nodes.set(user.id,user); }
+      catch { return; }
+      finally { st.sending = false; }
+    }
+    switchInput(false);
+    const tail = new Set([chapter,...fix.talk].map(x=>x.id));
+    const carry = plotState(story,path).filter(r=>tail.has(r.anchor));
+    await generate(user,{previous:chapter,correctionNote:fix.note,carry});
+  }
+
   async function regenerate(n, extraDirector = '') {
     const u = nodes.get(n.parentId);
     if (!u) return;
     const later = laterChapters(n);
-    await generate(u, { extraDirector }); // 新版本，旧版本保留，可左右切换
+    const carry = plotState(story,pathTo(n.id)).filter(r=>r.anchor === n.id);
+    await generate(u, { previous:n, extraDirector, carry, correctionNote:n.correctionNote || '' }); // 新版本，旧版本保留，可左右切换
     if (later > 0) toast(`原来后面的 ${later} 章留在旧版本那条分支里`);
   }
   async function retry(n) {
@@ -743,7 +834,7 @@ export async function render(root, { id }) {
         ? [parsed.title && '# ' + parsed.title, parsed.body].filter(Boolean).join('\n\n') + '\n\n'
         : n.text;
       const version = { id: uid(), storyId: n.storyId, parentId: n.parentId, role: n.role, kind: n.kind, text, createdAt: Date.now() };
-      await generate(u, { continueNode: version });
+      await generate(u, { previous:n, continueNode: version, carry:plotState(story,pathTo(n.id)).filter(r=>r.anchor === n.id) });
     } else {
       await generate(u, { continueNode: n });
     }
@@ -848,17 +939,22 @@ export async function render(root, { id }) {
     area.value = n.text || '';
     s.body.append(el('div', { class: 'field' }, area,
       el('div', { class: 'hint', text: '第一行“# ”后面是标题；【弹幕】和【选项】下面的内容会照常显示。改完下一轮模型看到的就是这个版本。' })));
+    const keepPhone=el('input',{type:'checkbox'});
+    keepPhone.checked=true;
+    s.body.append(el('label',{},keepPhone,' 保留本章及后续手机记录和同步摘录'),
+      el('div',{class:'hint',text:'改错字时保持勾选。若改动了剧情事实，取消勾选可隐藏原有记录。'}));
     s.foot.append(
       el('button', { class: 'btn ghost', onclick: () => s.close() }, '取消'),
       el('button', {
         class: 'btn primary',
         onclick: async () => {
           if (!area.value.trim()) { toast('内容不能为空'); return; }
-          n.text = area.value;
+          const saved={...n};
+          editChapterText(pathTo(n.id),n,area.value,keepPhone.checked);
           n.edited = true;
           if (n.status === 'error') { n.status = 'done'; n.error = null; }
           touch(n);
-          await db.put('nodes', n).catch(() => {});
+          try { await db.put('nodes', n); } catch { delete n.phoneEdit; Object.assign(n,saved); return; }
           const p = parseReply(n.text);
           if (n.id === story.headId && p.title) story.lastTitle = p.title;
           await saveStory();
@@ -876,9 +972,12 @@ export async function render(root, { id }) {
               okText: '记下',
             });
             if (fix?.trim()) {
-              cp.mem.corrections = [...(cp.mem.corrections || []), fix.trim()];
-              await db.put('nodes', cp.node).catch(() => {});
-              toast('已记进勘误');
+              const checkpoint=withCorrection(cp.mem,fix,cp.node.id);
+              try {
+                await db.put('nodes',{...cp.node,checkpoint});
+                cp.node.checkpoint=checkpoint;
+                toast('已记进勘误');
+              } catch { /* 保存失败由数据库提示 */ }
             }
           }
         },
@@ -941,7 +1040,7 @@ export async function render(root, { id }) {
     if (!prefix) { await regenerate(n, note); return; }
     const later = laterChapters(n);
     const a = { id: uid(), storyId: story.id, parentId: u.id, role: 'assistant', kind: 'play', text: prefix, createdAt: Date.now() };
-    await generate(u, { continueNode: a, rewriteNote: note });
+    await generate(u, { continueNode: a, rewriteNote: note, carry:plotState(story,pathTo(n.id)).filter(r=>r.anchor === n.id) });
     if (later > 0) toast(`原来后面的 ${later} 章留在旧版本那条分支里`);
   }
 
@@ -1036,14 +1135,18 @@ export async function render(root, { id }) {
   }
 
   // ───── 其他 ─────
-  async function editDirector(value = st.director) {
+  function managePlot(seed) {
+    openPlot(story,headPath(),{once:nextDirection(), next:()=>editDirector(), refresh:updateComposer, seed});
+  }
+  async function editDirector(value = nextDirection()) {
+    const anchor = nextAnchor();
     const v = await promptText({
       title: '导演指令', value,
       placeholder: '例：这一轮让他主动出手；节奏放慢一点；这轮写短些',
       hint: '只对下一轮生效，不会写进规则，也不会出现在正文里。',
       okText: '好',
     });
-    if (v != null) { st.director = v; updateComposer(); }
+    if (v != null) await saveNext(v,anchor);
   }
 
   async function pickConnection() {
@@ -1071,7 +1174,7 @@ export async function render(root, { id }) {
       { key: 'cost', label: '花费', hint: '这个故事和本月花了多少' },
       { key: 'ctx', label: '查看发给模型的内容', hint: '排查“为什么他又不像他了”' },
       { key: 'transcript', label: '导出游玩记录', hint: 'JSON 或纯文本；可选带弹幕、选项、番外' },
-      { key: 'export', label: '备份这个故事', hint: '完整存档（含所有分支），可以导回墨游；不含密钥' },
+      { key: 'export', label: '备份这个故事', hint: '含所有分支、手机私信和图片，不含密钥' },
       { key: 'refresh', label: '检查更新并刷新' },
     ]);
     if (!k) return;
@@ -1090,7 +1193,7 @@ export async function render(root, { id }) {
     else if (k === 'export') {
       const data = await exportStory(story.id);
       const d = new Date();
-      await saveFile(`墨游_${story.title}_备份_${d.getMonth() + 1}月${d.getDate()}日.json`, JSON.stringify(data, null, 1));
+      await saveFile(`墨游_${story.title}_备份_${d.getMonth() + 1}月${d.getDate()}日.json`, JSON.stringify(data));
     }
   }
 
@@ -1160,7 +1263,7 @@ export async function render(root, { id }) {
   }
 
   async function correctChar(n) {
-    const cards = (story.cards || []).filter((c) => c.name?.trim());
+    const cards = branchCards(story,pathTo(n.id)).filter((c) => c.name?.trim());
     if (!cards.length) {
       if (confirm('这个故事还没有角色卡。现在去建？')) go(`story/${encodeURIComponent(story.id)}/cards`);
       return;
@@ -1199,12 +1302,12 @@ export async function render(root, { id }) {
     setTimeout(() => area.focus(), 80);
   }
 
-  function showContext() {
+  async function showContext() {
     const draft = ta.value.trim();
     const path = headPath();
     const previewPath = draft ? [...path, composerTurn(st.ooc ? 'ooc' : 'play', draft)] : path;
     const lastCtx = !draft && st.lastCtxNodeId === story.headId ? st.lastCtx : null;
-    const ctx = lastCtx || buildContext(story, previewPath, { showThought: getPrefs().showThought, budgetChars: inputBudgetChars(st.conn), modules: st.modules, globalMemo: st.globalMemo });
+    const ctx = lastCtx || buildContext(story, previewPath, { phone:st.ooc?'':await phoneArchive(story.id,previewPath), showThought: getPrefs().showThought, budgetChars: inputBudgetChars(st.conn), modules: st.modules, globalMemo: st.globalMemo });
     const s = sheet({ title: lastCtx ? (headPath().at(-1)?.error?.kind === 'input_budget' ? '上轮未发送的内容' : '上一轮发给模型的内容') : draft ? '本轮草稿将发送的内容' : '按当前分支预览上下文' });
     const i = ctx.info;
     const block = (label, text, open = false) => {
@@ -1219,7 +1322,8 @@ export async function render(root, { id }) {
         (i.coreOmitted ? '核心记忆有 '+i.coreOmitted+' 条未带入。' : '') +
         (i.trimmed ? `最早的 ${i.trimmed} 条因为太长没有发送。` : '') +
         (i.memoryMode === 'layered' ? `核心栏带入 ${i.coreIncluded} 条，检索补回关键事实 ${i.coreRecalled} 条。` : '') +
-        (i.continuity ? `按场景接续，召回 ${i.retrievalHits.length} 条历史记忆。` : i.memoryMode === 'layered' ? '分层记忆模式。' : '整包档案模式。')),
+        (i.continuity ? `按场景接续，召回 ${i.retrievalHits.length+(i.historyCount||0)} 条历史记忆。` : i.memoryMode === 'layered' ? '分层记忆模式。' : '整包档案模式。')),
+      i.evidence ? el('div', { class:'hint', text:describeEvidence(i.evidence) }) : null,
       i.continuity ? el('div', { class: 'card', style: { fontSize: '14px', lineHeight: '1.6' } },
         el('div', { text: '原文章节：' + (i.continuity.kept.join('、') || '无') }),
         i.continuity.excerpts.length ? el('div', { text: '额外引用：第 ' + i.continuity.excerpts.join('、') + ' 章' }) : null,
@@ -1248,8 +1352,13 @@ export async function render(root, { id }) {
     const d = e.detail || {};
     if (d.storyId !== story.id) return;
     const n = nodes.get(d.nodeId);
+    if(n&&d.milestones){n.milestones=d.milestones;indexOrigins(nodes);}
     if (n && n.checkpoint !== d.mem) { n.checkpoint = d.mem; if (!destroyed && !st.archiving) renderFeed({ keepScroll: true }); }
   };
+  const onMarks=({detail:d})=>{
+    if(d.storyId===story.id&&nodes.has(d.nodeId))nodes.get(d.nodeId).milestones=d.marks;
+  };
+  window.addEventListener('moyu:milestones',onMarks);
   window.addEventListener('moyu:checkpoint', onCheckpoint);
   // 存档员新建了角色卡（可能是别的页面发起的）：换成最新的卡，免得之后保存故事时把新卡覆盖掉
   const onCards = (e) => { if (e.detail?.storyId === story.id && Array.isArray(e.detail.cards)) story.cards = e.detail.cards; };
@@ -1263,6 +1372,7 @@ export async function render(root, { id }) {
     const mine = nodes.get(obj.id);
     if (mine === obj || obj.id === st.streaming?.id) return;
     nodes.set(obj.id, JSON.parse(JSON.stringify(obj)));
+    if(obj.milestones||mine?.milestones)indexOrigins(nodes);
     nodesDirty = true;
   };
   window.addEventListener('moyu:put', onPut);
@@ -1288,8 +1398,13 @@ export async function render(root, { id }) {
   void recoverArchive();
   void resumePending();
   const destroy = () => {
+    if (destroyed) return;
+    const other = st.ooc ? 'play' : 'ooc';
+    if (ta.value || drafts[other]) playDrafts.set(id,{drafts,head:story.headId,text:ta.value,ooc:st.ooc});
+    else playDrafts.delete(id);
     destroyed = true;
     clearInterval(archTimer);
+    window.removeEventListener('moyu:milestones',onMarks);
     window.removeEventListener('moyu:checkpoint', onCheckpoint);
     window.removeEventListener('moyu:cards', onCards);
     window.removeEventListener('moyu:put', onPut);
@@ -1299,6 +1414,7 @@ export async function render(root, { id }) {
     unwatch();
     if (st.streaming) st.streaming.ctrl.abort('leave');
   };
+  destroy.hasHiddenDraft = () => !!drafts[st.ooc?'play':'ooc'].trim();
   destroy.busy = () => jobs > 0;
   destroy.onIdle = (fn) => { idleCbs.add(fn); return () => idleCbs.delete(fn); };
   // 从后台切回来：连接、模块可能在设置里改过，重新拿一下；别处改过的章节重新画

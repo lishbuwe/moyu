@@ -1,3 +1,5 @@
+import {applyResolutions,namedCards} from './memory-links.js';
+import { plotState, plotMemory, directionBlock } from './plot.js';
 import { leanMemory, covered } from './lean-memory.js';
 import { passageForFact, recallPassages } from './recall.js';
 // 墨游 · 每轮重新拼装发给模型的内容
@@ -8,7 +10,7 @@ import { INPUT_CONVENTION, PERSONAL_RULES, OPTION_GUIDE } from './personal.js';
 import { protagonistState, PROTAGONIST_FIELDS } from './protagonist.js';
 import { EMPHASIS_GUIDE } from './inline.js';
 import { stripReasoning, finalOutputGuide } from './reasoning.js';
-import { projectColumns, coreFact, layeredMemory } from './structured-memory.js';
+import { projectColumns, coreFact, historyBlocks, milestonesOn, selectHistory } from './structured-memory.js';
 import { activeEdition, editionMemory } from './consolidation.js';
 import { continuityPlan } from './continuity.js';
 
@@ -66,6 +68,11 @@ export function rewriteMsg(note) {
 
 // ───────────── 角色卡与规则模块 ─────────────
 
+// 老档没有节点依据时保持原有可见性。新建卡先跟随整理节点，玩家确认后转为故事卡。
+export function branchCards(story,path){
+  const ids=new Set(path.map(n=>n.id));
+  return (story.cards||[]).filter(c=>!c.auto?.nodeId||ids.has(c.auto.nodeId));
+}
 export function splitNames(card) {
   return [card.name, ...String(card.aliases || '').split(/[,，、;；\s]+/)].map((x) => (x || '').trim()).filter((x) => x.length >= 1);
 }
@@ -136,7 +143,7 @@ function scanText(path, extra = '') {
  */
 export function selectExtras(story, path, modules = [], extra = '') {
   const scan = scanText(path, extra);
-  const cards = (story.cards || []).filter((c) => c.name?.trim());
+  const cards = branchCards(story,path).filter((c) => c.name?.trim());
   const sentCards = cards.filter((c) => c.core || mentioned(scan, c));
   const present = sentCards.filter((c) => mentioned(scan, c));
   const enabled = new Set(Object.keys(story.modules || {}).filter((k) => story.modules[k]));
@@ -204,11 +211,18 @@ export function inputBudgetChars(conn) {
   return Number.isFinite(n) && n >= 6000 && n <= 120000 ? Math.floor(n) : 30000;
 }
 
-export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2, modules = [], extra = '', globalMemo = '', continuationMessages = [], showThought = false } = {}) {
+export function buildContext(story, path, { phone = '', correctionNote = '', plotNode = null, budgetChars = 60000, keepRawLast = 2, modules = [], extra = '', globalMemo = '', continuationMessages = [], showThought = false } = {}) {
   const lean = story.memoryMode !== 'full';
-  let { sentCards, present, sentModules } = selectExtras(story, path, modules, extra);
   const cp = latestCheckpoint(path);
-  if (cp) cp.mem = editionMemory(cp.mem, activeEdition(path));
+  const marks=milestonesOn(plotNode?.milestones?.length?[...path,{id:plotNode.id,milestones:plotNode.milestones}]:path);
+  story={...story,cards:namedCards(branchCards(story,path),marks,cp?.mem.cards)};
+  let { sentCards, present, sentModules } = selectExtras(story, path, modules, extra);
+  const names=story.cards.map(c=>c.name);
+  const records=cp?.mem.records||[];
+  const history=applyResolutions(records,[...marks,...(Array.isArray(phone)?phone:[])],names);
+  const plot = plotState(story, plotNode ? [...path, plotNode] : path);
+  if (cp) cp.mem = plotMemory(editionMemory(cp.mem, activeEdition(path)), plot);
+  if(cp&&Array.isArray(cp.mem.records))cp.mem={...cp.mem,records:applyResolutions(records,cp.mem.records,names)};
   const compact = !!cp && Array.isArray(cp.mem.records) && story.memoryMode !== 'full';
   const recentN = Math.max(2, Math.min(lean ? 6 : 4, Number(story.recentChapters) || 3));
   const continuity = story.memoryMode !== 'full' ? continuityPlan(story, path, cp, splitNames, { recentN, extra }) : null;
@@ -221,7 +235,7 @@ export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2
   }
   const selection = lean ? leanMemory(cp?.mem, [user?.text,director].filter(Boolean).join(' '), director,
     recentBodies.at(-1) || '', (story.cards || []).flatMap(splitNames), [...present.flatMap(splitNames),story.protagonist?.name].filter(Boolean), Math.min(1800,Math.floor(budgetChars/6))) : null;
-  const layered = compact ? selection || layeredMemory(cp.mem, scanText(path, extra), { requireMatch: true, prioritizeCore: true }) : null;
+  const layered = compact ? selection : null;
   const parts = [];
   const add = (label, text, kind) => { if (text?.trim()) parts.push({ label, text: text.trim(), kind }); };
   function promptCard(c) {
@@ -234,6 +248,11 @@ export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2
   add('全局备忘', globalMemo?.trim() ? '【全局备忘（所有故事通用）】\n' + globalMemo.trim() : '', 'rules');
   add('世界与角色设定', story.world?.trim() ? '【世界与角色设定】\n' + story.world.trim() : '', 'world');
   add('主角', protagonistText(story, path), 'card');
+  add('玩家输入约定', INPUT_CONVENTION, 'rules');
+  add('输出格式', '【输出格式】\n' + formatContract({ showThought, danmu: story.danmu !== false, options: story.options !== false }), 'format');
+  if (continuity) add('互动连续性', '【互动连续性】\n初始设定是故事的起点。判断人物现在的态度、距离和措辞时，以本分支中已经发生的互动为依据。较早片段只是前因；可以延续、暂时搁下或在合适时回应。保留仍未挑明的地方，不替人物定性。', 'rules');
+  // 人物进出场、按人筛选的信息差和检索结果只影响后半段。
+  const cachePrefix = parts.map(p=>p.text).join('\n\n');
   for (const c of sentCards.filter((c) => c.core)) add(`角色卡 · ${c.name}（常驻）`, promptCard(c), 'card');
   if (cp && !compact) add(`前情档案 · 整理到第 ${cp.mem.upTo} 章`, memoryText(cp.mem), 'memory');
   if (layered?.core) add('永久核心记忆', `【永久核心：已发生的关键事实】\n${layered.core}`, 'memory');
@@ -241,13 +260,9 @@ export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2
     const current = [`当前已整理到第 ${cp.mem.upTo} 章`, ...(lean ? continuity.activeLines.map(line=>line.detail) : Object.entries(cp.mem.cards || {}).map(([name, v]) => `${name}：${String(v.now || '').slice(0, 160)}`).slice(0, 5)), layered.state].filter(Boolean).join('\n');
     add('当前状态', `【当前状态和未决事项】\n${current}`, 'memory');
   }
-  // 只在稳定前缀末尾放缓存断点；本轮命中的模块和非核心角色不会使它失效。
-  let cachePrefix = parts.map((p) => p.text).join('\n\n');
   for (const m of sentModules) add(`规则模块 · ${m.name}${m.mode === 'manual' ? '（情境）' : m.mode === 'keyword' ? '（关键词）' : ''}`, `【规则模块·${m.name}】\n${m.text.trim()}`, 'module');
   for (const c of sentCards.filter((c) => !c.core)) add(`角色卡 · ${c.name}（被提到）`, promptCard(c), 'card');
-  add('玩家输入约定', INPUT_CONVENTION, 'rules');
-  add('输出格式', '【输出格式】\n' + formatContract({ showThought, danmu: story.danmu !== false, options: story.options !== false }), 'format');
-  if (continuity) add('互动连续性', '【互动连续性】\n初始设定是故事的起点。判断人物现在的态度、距离和措辞时，以本分支中已经发生的互动为依据。较早片段只是前因；可以延续、暂时搁下或在合适时回应。保留仍未挑明的地方，不替人物定性。', 'rules');
+  if(typeof phone==='string')add('手机 · 已同步', phone, 'phone');
   let system = parts.map((p) => p.text).join('\n\n');
   const chapterReplies = path.map((n, i) => n.role === 'assistant' && n.kind !== 'ooc' && n.text?.trim() ? i : -1).filter((i) => i >= 0);
   const startReply = chapterReplies[Math.max(0, chapterReplies.length - recentN)];
@@ -268,7 +283,11 @@ export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2
     if (n.role === 'user') {
       let content = userContent(n, { withDirector: n === lastUser });
       if (n === lastUser) {
-        if (n.kind !== 'ooc') content += fmtTail;
+        if (n.kind !== 'ooc') {
+          content += directionBlock(plot);
+          if (correctionNote) content += '\n\n' + correctionNote;
+          content += fmtTail;
+        }
         if (extra.trim()) content += directorBlock(extra);
       }
       return { role: 'user', content };
@@ -290,6 +309,24 @@ export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2
   }
   const lead = {role:'user',content:cp ? '（更早的剧情见系统提示里的“前情档案”。下面从最近一章接着来。）' : '（更早的剧情因为太长没有发送。下面从这里接着来。）'};
   const fixedSize = () => size(messages) + system.length + continuationChars + (messages[0]?.role === 'assistant' ? lead.content.length : 0);
+  // 在强制内容之后分配同一份剩余预算，短档案也能使用里程碑和已同步事件。
+  let historyCount=0;
+  function includeHistory(reserve=0){
+    const room=budgetChars-fixedSize()-reserve;
+    if(room<=160||!history.length)return;
+    const picked=selectHistory(history,{
+      query:[user?.text,director].filter(Boolean).join(' '),scene:recentBodies.at(-1)||'',
+      present:present.flatMap(splitNames),known:[system,...recentBodies],chapter:chapterReplies.length,limit:room-160
+    });
+    historyCount=picked.length;
+    const blocks=historyBlocks(picked);
+    add('情感里程碑',blocks.milestones,'memory');
+    add('手机 · 已同步',blocks.phone,'phone');
+    for(const x of picked)materials.push({source:x.phone?'手机事件':'情感里程碑',id:x.row.id,
+      chapter:x.row.sourceTo,reason:x.reason,chars:x.line.length});
+    if(picked.length)system=parts.map(p=>p.text).join('\n\n');
+  }
+
   if (continuity) {
     const evidence = selection?.verify && selection.candidates.find(({r})=>
       r.event.length + 18 <= 1200 && !parts.some(p=>p.text.includes(r.event)) && !covered(r.event,recentBodies,cp?.mem.records));
@@ -311,9 +348,9 @@ export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2
       } else parts.splice(parts.indexOf(part),1);
       const entry = materials.find(m=>m.source==='角色卡' && m.id===card.name);
       if (entry) Object.assign(entry,{chars:here ? part.text.length : 0,reason:here ? '预算不足，省略原话示范' : '预算不足，省略离场索引'});
-      cachePrefix = '';
       system = parts.map(p=>p.text).join('\n\n');
     }
+    includeHistory(evidenceSpace);
     const selected = new Map();
     const baseline = continuity.chapters.filter((c) => c.index >= recentStart);
     for (const chapter of baseline) selected.set(chapter.id, null);
@@ -378,8 +415,9 @@ export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2
     const quoteTitle = '【较早互动原文·供接续参考】';
     let quoteRoom = Math.min(lean ? 1600 : 3200, remaining);
     const seen = new Set();
-    for (const { chapter, quote, detail, pinned, key: passageKey, reason, rounds, fresh } of continuity.excerpts) {
-      if (lean && selection.fastPath && !pinned && !continuity.excerpts.some(hit=>hit.pinned && hit.chapter.id === chapter.id)) continue;
+    let openRoom=450;
+    for (const { chapter, quote, detail, pinned, key: passageKey, reason, rounds, fresh, openLine } of continuity.excerpts) {
+      if (lean && selection.simple && !openLine && !pinned && !continuity.excerpts.some(hit=>hit.pinned && hit.chapter.id === chapter.id)) continue;
       const key = chapter.id + '\n' + quote;
       if (selected.has(chapter.id) || seen.has(key) || quotes.some((item) =>
         item.chapter === chapter.no && (item.quote.includes(quote) || quote.includes(item.quote)))) continue;
@@ -387,6 +425,10 @@ export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2
       const chars = text.length + 2 + (quotes.length ? 0 : quoteTitle.length + 1);
       if (chars > remaining || (!(lean && pinned) && chars > quoteRoom)) continue;
       if (!(lean && pinned)) quoteRoom -= chars;
+      if(openLine&&selection.simple){
+        if(chars>openRoom)continue;
+        openRoom-=chars;
+      }
       remaining -= chars;
       quotes.push({ chapter: chapter.no, text, quote }); seen.add(key);
       if (passageKey) automatic.push({ nodeId: chapter.id, chapter: chapter.no, key: passageKey, quote, reason, rounds, fresh });
@@ -398,7 +440,7 @@ export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2
       if (selected.has(chapter.id) || quotes.some((quote) => quote.chapter === chapter.no)) continue;
       if (lean) {
         const topics = [...selection.terms.filter(t=>!(story.cards||[]).some(c=>splitNames(c).includes(t))), ...selection.topicTerms];
-        if (selection.fastPath || !topics.some(t=>continuity.body(chapter).includes(t) && !recentBodies.some(body=>body.includes(t)))) continue;
+        if (selection.simple || !topics.some(t=>continuity.body(chapter).includes(t) && !recentBodies.some(body=>body.includes(t)))) continue;
       }
       const text = [`〔第${chapter.no}章〕`, chapter.user ? '玩家：' + userContent(chapter.user) : '', message(chapter.node).content].filter(Boolean).join('\n');
       const chars = text.length + 2 + (pendingBlocks.length ? 0 : pendingTitle.length + 1);
@@ -432,13 +474,18 @@ export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2
     }
     continuityInfo = { kept: keptChapters, excerpts: [...new Set(quotes.map((x) => x.chapter))], omitted, sceneOmitted, automatic };
   }
-  if (!continuity && fixedSize() > budgetChars) {
+  if (!continuity) {
+    // 先腾出实际命中内容所需的空间，再计算可用预算。保留近期原文底线。
+    const wanted=historyBlocks(selectHistory(history,{query:[user?.text,director].filter(Boolean).join(' '),
+      present:present.flatMap(splitNames),known:[system],chapter:chapterReplies.length}));
+    const reserve=wanted.phone||wanted.milestones?Math.min(2400,wanted.phone.length+wanted.milestones.length+165):0;
     const protectedIndex = Math.max(0,recentStart - path.indexOf(recentPath[0]));
     const removable = recentPath.slice(0,protectedIndex).filter(n=>kept.includes(n) && (n.role==='user' || message(n, rawSet.has(n.id)).content)).length;
-    while (trimmed < removable && fixedSize() > budgetChars) {
+    while (trimmed < removable && fixedSize()+reserve > budgetChars) {
       messages.shift();
       trimmed++;
     }
+    includeHistory();
   }
   if (messages[0]?.role === 'assistant') messages.unshift(lead);
   messages.push(...continuationMessages);
@@ -448,7 +495,7 @@ export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2
     cachePrefix,
     messages,
     info: {
-      materials, memoryPlan: lean ? 'lean' : 'legacy', fastPath: selection?.fastPath || false,
+      materials, memoryPlan: lean ? 'lean' : 'legacy', historyCount, fastPath: !!selection?.fastPath && !historyCount,
       systemChars: system.length, historyChars, totalChars: system.length + historyChars, budgetChars, trimmed, count: messages.length,
       parts: parts.filter((p) => p.text).map((p) => ({ label: p.label, chars: p.text.length, text: p.text, kind: p.kind })),
       cards: sentCards.map((c) => c.name), present: present.map((c) => c.name), modules: sentModules.map((m) => m.name),

@@ -1,5 +1,10 @@
+import {indexOrigins} from '../memory-links.js';
+import {historyCards} from './history.js';
+import { openPlot } from './plot.js';
+import { plotState, plotMemory } from '../plot.js';
 // 墨游 · 记忆（前情档案）：查看、修改、整理
 
+import { readEvidence, saveEvidence } from '../evidence.js';
 import { db } from '../db.js';
 import { el, toast, sheet } from '../util.js';
 import { resolveConnection, getConnections, getPrefs, connLabel, go, setCurrentStory, watchStory, PLAY_KEYS } from '../state.js';
@@ -42,6 +47,40 @@ export async function render(root, { id }) {
   const migration = await migrateCheckpoints(nodes, db);
   if (migration.failed) toast(`${migration.failed} 份旧档案暂未迁移，已保留原文；请检查设备存储空间`, 5000);
   const conns = await getConnections();
+  let lookup = await readEvidence(id);
+  const writer = await resolveConnection(story);
+  function evidenceCard() {
+    const box = el('details', {class:'card'});
+    const summary = el('summary', {style:{cursor:'pointer'}});
+    const picker = el('select', {'aria-label':'回忆助手连接'}, el('option',{value:''},'选择独立连接'));
+    for (const c of conns) if (c.id !== writer?.id) picker.append(el('option',{value:c.id},connLabel(c)));
+    const storyOn = el('input', { type:'checkbox', 'aria-label':'正文查旧事' });
+    const extraOn = el('input', { type:'checkbox', 'aria-label':'全知番外补查' });
+    const toggle = (title, note, input) => el('div',{class:'switch-row'},
+      el('div',{class:'lbl'},title,el('small',{},note)),el('label',{class:'switch'},input,el('span')));
+    function refresh() {
+      picker.value = lookup.connection || '';
+      const ready = !!picker.value;
+      storyOn.checked = ready && !!lookup.story;
+      extraOn.checked = ready && !!lookup.extra;
+      storyOn.disabled = extraOn.disabled = !ready;
+      summary.textContent = '回忆助手 · ' + ([storyOn.checked && '正文', extraOn.checked && '番外'].filter(Boolean).join('、') || '未开启');
+    }
+    refresh();
+    box.addEventListener('change',async () => {
+      const next = { connection:picker.value, story:!!picker.value && storyOn.checked, extra:!!picker.value && extraOn.checked };
+      picker.disabled = storyOn.disabled = extraOn.disabled = true;
+      try { await saveEvidence(id,next); lookup = next; }
+      catch { toast('回忆助手设置未保存'); }
+      finally { picker.disabled = false; refresh(); }
+    });
+    box.append(summary,el('div',{class:'field',style:{marginTop:'14px'}},el('label',{},'筛选旧正文的连接'),picker),
+      el('div',{class:'hint'},picker.options.length < 2 ? '先在设置中添加另一条 API 连接。' : '建议选低价模型。与写作连接相同时自动跳过。'),
+      toggle('正文查旧事','每轮最多筛选一次，补充最多 3 段原文。',storyOn),
+      toggle('全知番外补查','缺少线索时再查一次，共补充最多 6 段。',extraOn),
+      el('div',{class:'hint'},'仅对本机这本故事生效。会把要求和候选原文发送给所选连接，单独计费。关闭后仍会在本机检索。'));
+    return box;
+  }
   let running = null;
   let destroyed = false;
   let statusEl = null;
@@ -61,7 +100,7 @@ export async function render(root, { id }) {
 
   function draw() {
     const path = pathTo(nodes, story.headId);
-    const { cp, upTo, pending } = pendingChapters(path);
+    const { cp, upTo, pending, all } = pendingChapters(path);
     sub.textContent = cp ? `整理到第 ${upTo} 章 · ${pending.length ? `还有 ${pending.length} 章没整理` : '已是最新'}` : `还没整理过 · ${pending.length} 章`;
     wrap.replaceChildren();
 
@@ -91,16 +130,7 @@ export async function render(root, { id }) {
       onclick: async () => {
         if (running || archivingNow(story.id)) return;
         if (!confirm(`删掉最近这次整理（第 ${cp.mem.lastRun?.from || '?'}–${cp.mem.upTo} 章），从上一次的档案重新整理？你在这次档案里手动改过的内容也会丢掉。`)) return;
-        const backup = cp.node.checkpoint;
-        delete cp.node.checkpoint;
-        await db.put('nodes', cp.node);
-        const ok = await run();
-        if (!ok && !cp.node.checkpoint) {   // 没整理成：把原来的档案放回去
-          cp.node.checkpoint = backup;
-          await db.put('nodes', cp.node).catch(() => {});
-          if (!destroyed) draw();
-          toast('没整理成，已恢复原来的档案');
-        }
+        await run({id:cp.node.id,expected:JSON.stringify(cp.node.checkpoint)});
       },
     }, '重新整理最近一次') : null;
     if (redoBtn) redoBtn.disabled = !!running || !!ext;
@@ -110,6 +140,7 @@ export async function render(root, { id }) {
         cp && !stop ? el('button', { class:'btn small', onclick:async () => {
           try { await openEdition(story,path,cp,await archiveConn(story),async () => { showOriginal = false; await reload(); }, {host:root}); } catch (e) { toast(e.message); }
         } }, '整合已有记忆') : null), status, editionLine),
+      evidenceCard(),
       el('details', {class:'card'}, el('summary',{text:'整理设置与更多操作'}),
         el('div',{class:'switch-row'}, el('label',{text:'自动整理间隔（章，0 为关闭）'}),every),
         el('div',{class:'field'}, el('label',{text:'整理用的连接'}),connSel),
@@ -124,6 +155,7 @@ export async function render(root, { id }) {
         runBtn.textContent = `从第 ${pending[0].no} 章继续整理`;
       }
     });
+    wrap.append(...historyCards(story,path,all,nodes));
     if (!cp) {
       return;
     }
@@ -180,7 +212,7 @@ export async function render(root, { id }) {
     // 未决事项一览（只读）：按来源批次从旧到新排，最久没动的排前面；数据来自结构化记录，不改任何记忆
     const threadsOverview = () => {
       if (!Array.isArray(m.records)) return null;
-      const list = activeRecords(m).filter(r => r.column === 'threads' && !r.dormant)
+      const list = activeRecords(plotMemory(m,plotState(story,path))).filter(r => r.column === 'threads' && !r.dormant)
         .sort((a, b) => (a.sourceTo - b.sourceTo) || (a.sourceFrom - b.sourceFrom) || ((a.order || 0) - (b.order || 0)));
       if (!list.length) return null;
       return el('div', { class: 'field' },
@@ -190,8 +222,12 @@ export async function render(root, { id }) {
           el('div', { class: 'hint', text: r.sourceChapter ? `来自第 ${r.sourceChapter} 章` : `来自第 ${r.sourceFrom}–${r.sourceTo} 章` }))));
     };
     section('暗线与信息差').append(el('div', {},
-      threadsOverview(),
-      listArea('threads', '未决事项、未兑现的承诺、暗线'),
+      el('button',{class:'btn small', onclick:()=>openPlot(story,path,{threads:true,refresh:()=>{
+        const old = wrap.querySelector('.thread-overview');
+        old?.replaceChildren(threadsOverview() || '');
+      }})},'整理暗线'),
+      el('div',{class:'thread-overview'},threadsOverview()),
+      el('details',{},el('summary',{text:'编辑原始条目（含手动收起的暗线）'}),listArea('threads', '未决事项、未兑现的承诺、暗线')),
       listArea('knowledge', '信息差：谁知道什么、谁不知道', '防止角色开上帝视角。'),
       listArea('offscreen', '暗处动向：各角色接下来想做什么', '让角色在你不推的时候也会自己出手。'),
       listArea('repeats', '最近反复出现的套路', '下一段会提醒模型换个写法。')));
@@ -215,15 +251,21 @@ export async function render(root, { id }) {
         class: 'btn primary',
         onclick: async () => {
           if (running || archivingNow(story.id)) { toast('正在整理，等它完成再保存修改'); return; }
-          const changed = { ...m };
+          const expected=JSON.stringify(m);
+          const next=structuredClone(m);
+          const changed = { ...next };
           for (const [k, ta] of Object.entries(fields)) changed[k] = lines(ta);
           if (m.early?.trim() || m.earlyUpTo) changed.early = early.value.trim();
           sums.forEach(({ x, ta }) => { x.text = ta.value.trim(); });
           changed.summaries = sums.map(({ x }) => x).filter((x) => x.text);
-          for (const c of cardFields) m.cards[c.name] = { now: c.now.value.trim(), arc: c.arc.value.trim(), relation: c.rel.value.trim() };
-          syncStructured(m, changed, { from: m.upTo, to: m.upTo, branchId: cp.node.id });
-          m.edited = Date.now();
-          await db.put('nodes', cp.node);
+          for (const c of cardFields) next.cards[c.name] = { now: c.now.value.trim(), arc: c.arc.value.trim(), relation: c.rel.value.trim() };
+          syncStructured(next, changed, { from: m.upTo, to: m.upTo, branchId: cp.node.id });
+          next.edited = Date.now();
+          try {
+            const marks=await db.saveArchive(cp.node,next,[],{expected,headId:story.headId});
+            cp.node.checkpoint=next;
+            if(marks)cp.node.milestones=marks;
+          } catch(e){ toast(e.message);return; }
           toast('档案已保存，下一轮生效');
           draw();
         },
@@ -231,7 +273,7 @@ export async function render(root, { id }) {
       el('span', { class: 'hint', style: { margin: 0 }, text: '只改最新这一份；回退到更早的章节时，会用当时那一份。' })));
   }
 
-  async function run() {
+  async function run(redo) {
     if (running || archivingNow(story.id)) return false;
     const conn = await archiveConn(story);
     if (!conn) { toast('先在设置里添加连接'); return false; }
@@ -242,7 +284,7 @@ export async function render(root, { id }) {
     try {
       const path = pathTo(nodes, story.headId);
       const r = await runArchivist(story, nodes, path, conn, {
-        signal: ctrl.signal, ctrl,
+        signal: ctrl.signal, ctrl, redo,
         onProgress: (t) => { if (running) { running.text = t; if (statusEl && !destroyed) statusEl.textContent = t; } },
       });
       running = null;
@@ -294,8 +336,14 @@ export async function render(root, { id }) {
     const d = e.detail || {};
     if (d.storyId !== story.id || destroyed) return;
     const n = nodes.get(d.nodeId);
-    if (n) { n.checkpoint = d.mem; draw(); }
+    if (n) { n.checkpoint = d.mem; if(d.milestones)n.milestones=d.milestones; indexOrigins(nodes); draw(); }
   };
+  const onMarks=({detail:d})=>{
+    if(d.storyId!==story.id||destroyed)return;
+    const n=nodes.get(d.nodeId);
+    if(n&&n.milestones!==d.marks){n.milestones=d.marks;indexOrigins(nodes);draw();}
+  };
+  window.addEventListener('moyu:milestones',onMarks);
   window.addEventListener('moyu:checkpoint', onCheckpoint);
   const onCards = (e) => { if (e.detail?.storyId === story.id && Array.isArray(e.detail.cards)) story.cards = e.detail.cards; };
   window.addEventListener('moyu:cards', onCards);
@@ -319,7 +367,8 @@ export async function render(root, { id }) {
   const isBusy = () => !!running || !!archivingNow(story.id) || editionRunning(story.id) > 0;
   const fireIdle = () => { if (!isBusy()) idleCbs.forEach((f) => { try { f(); } catch {} }); };
   const offRunChange = onEditionRunChange(() => { void refreshEditionLine(); fireIdle(); });
-  const destroy = () => { destroyed = true; document.removeEventListener('visibilitychange',recover); clearInterval(timer); window.removeEventListener('moyu:checkpoint', onCheckpoint); window.removeEventListener('moyu:cards', onCards); unwatch(); offRunChange(); };
+  const destroy = () => { destroyed = true; document.removeEventListener('visibilitychange',recover); clearInterval(timer); window.removeEventListener('moyu:milestones',onMarks);
+    window.removeEventListener('moyu:checkpoint', onCheckpoint); window.removeEventListener('moyu:cards', onCards); unwatch(); offRunChange(); };
   destroy.busy = isBusy;
   destroy.onIdle = (fn) => { idleCbs.add(fn); return () => idleCbs.delete(fn); };
   return destroy;

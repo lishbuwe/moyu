@@ -1,5 +1,8 @@
 // 墨游 · 讨论页：列表 + 单个讨论
 
+import { openReferencePanel, receipt } from './reference-panel.js';
+import { getScope, resolveRefs, referenceBlock } from '../references.js';
+import { compressPhoto, validPhoto, MAX_IMAGES } from '../vision.js';
 import { db } from '../db.js';
 import { el, toast, sheet, menu, promptText, autoGrow, ago, pickRawFile } from '../util.js';
 import { go, getConnections, resolveConnection, connLabel, getGlobalMemo, setGlobalMemo, getPrefs } from '../state.js';
@@ -88,12 +91,62 @@ async function renderChat(root, id) {
   let ctrl = null;
   let destroyed = false;
   d.pendingAttachments = d.pendingAttachments || [];
+  let scope=await getScope(id),manual=[],loadingPhoto=false;
+  d.pendingImages=Array.isArray(d.pendingImages)?d.pendingImages.filter(validPhoto):[];
+  const refBtn=el('button',{class:'chip',onclick:()=>{
+    if (jobs) return toast('等本轮结束后再改引用');
+    openReferencePanel(d,scope,manual,ta.value,(config,hits)=>{
+      scope=config;manual=hits;drawPending();
+    }).catch(e=>toast(e.message));
+  }});
+  async function addPhotos(files,reuse) {
+    if(loadingPhoto || jobs || attachBtn.disabled) return toast('请稍候再添加图片');
+    if (!files.length && !reuse) return;
+    if (d.pendingImages.length+(reuse?1:files.length)>MAX_IMAGES) return toast('每轮最多 4 张图片');
+    loadingPhoto=true;photoBtn.disabled=true;
+    try {
+      const photos=[];
+      if(reuse) photos.push(reuse);
+      for(const file of files) photos.push(await compressPhoto(file));
+      d.pendingImages.push(...photos);
+      try { await saveDiscussion(d); } catch(e) { d.pendingImages.splice(-photos.length);throw e; }
+      drawPending();
+    } catch(e) { toast(e.message,4500); }
+    finally { loadingPhoto=false;photoBtn.disabled=false; }
+  }
+  const photoBtn=el('button',{class:'chip',onclick:()=>{
+    const input=el('input',{type:'file',accept:'image/*',multiple:true});
+    input.onchange=()=>addPhotos([...input.files]);input.click();
+  }},'图片');
+  function gallery(images,pending=false) {
+    if(!Array.isArray(images) || !images.some(validPhoto)) return null;
+    return el('div',{class:'mx-images'},...images.filter(validPhoto).map((pic,i)=>{
+      const preview=()=>{
+        const s=sheet({title:'查看图片'});
+        s.body.append(el('img',{class:'mx-preview',src:pic.data,alt:'讨论图片'}));
+        if (!pending) s.foot.append(el('button',{class:'btn primary',onclick:()=>{s.close();addPhotos([],pic);}},'再次附上'));
+      };
+      return el('div',{class:'mx-thumb'},el('button',{onclick:preview},el('img',{alt:'查看图片 '+(i+1),src:pic.data,loading:'lazy'})),
+        pending?el('button',{class:'mx-remove','aria-label':'移除图片 '+(i+1),onclick:async()=>{
+          if (jobs || loadingPhoto) return;
+          const prev=d.pendingImages;d.pendingImages=prev.filter((_,j)=>i!==j);
+          try {await saveDiscussion(d);} catch(e){d.pendingImages=prev;toast(e.message);}
+          drawPending();
+        }},'×'):null);
+    }));
+  }
   const pendingFiles = el('div', { class: 'pending-attachments' });
-  const drawPending = () => pendingFiles.replaceChildren(...d.pendingAttachments.map(a => attachmentCard(a, {
+  const drawPending = () => {
+    refBtn.textContent='资料库'+(manual.length?' · 本轮 '+manual.length:scope.auto?' · 自动':'');
+    refBtn.classList.toggle('on',!!manual.length||scope.auto);
+    pendingFiles.replaceChildren(...(d.pendingImages.length?[gallery(d.pendingImages,true),
+      el('div',{class:'hint'},'图片仅本轮发送，需视觉模型，可能额外计费。压缩图随讨论备份。')]:[]),...d.pendingAttachments.map(a => attachmentCard(a, {
     storyId: d.storyId, onChange: () => saveDiscussion(d).catch(e => toast('附件保存失败：' + e.message)),
     onRemove: async () => { d.pendingAttachments = d.pendingAttachments.filter(x => x.id !== a.id); await saveDiscussion(d); drawPending(); },
   })));
+  };
   const attachBtn = el('button', { class: 'chip', onclick: async () => {
+    if (jobs || loadingPhoto) return toast('请稍候再添加附件');
     const file = await pickRawFile('.png,.json,.txt,.md'); if (!file) return;
     attachBtn.disabled = true;
     try {
@@ -116,7 +169,7 @@ async function renderChat(root, id) {
   const chipCh = el('button', { class: 'chip', onclick: () => chooseChapters() });
   const composer = el('div', { class: 'composer' },
     pendingFiles,
-    el('div', { class: 'bar' }, attachBtn, chipChanges, d.storyId ? chipCh : null, chipNew),
+    el('div', { class: 'bar' }, refBtn,photoBtn,attachBtn, chipChanges, d.storyId ? chipCh : null, chipNew),
     el('div', { class: 'inrow' }, ta, sendBtn));
   const draftBar = el('div', { class: 'bar' });
   // 待确认草稿入口：整理成修改 / 生成新故事的结果先存进讨论，切走或关窗都不丢，回来点开确认
@@ -128,6 +181,10 @@ async function renderChat(root, id) {
       draftBar.append(el('button', { class: 'chip', onclick: () => openPendingNewStory() }, '📖 新故事草稿待确认'));
     draftBar.style.display = draftBar.childElementCount ? '' : 'none';
   }
+  ta.addEventListener('paste',e=>{
+    const files=[...(e.clipboardData?.files||[])].filter(f=>f.type.startsWith('image/'));
+    if(files.length){e.preventDefault();addPhotos(files);}
+  });
   autoGrow(ta);
   drawPending();
   ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); onSend(); } });
@@ -156,7 +213,7 @@ async function renderChat(root, id) {
           const u = await getUndo();
           if (!u || u.at !== m.undo) { toast('只能撤销最近一次写回'); return; }
           if (!confirm('撤销这次写回？设定、角色卡、前情档案和全局备忘会回到写回之前。')) return;
-          await undoLast();
+          try { await undoLast(); } catch(e){toast(e.message);return;}
           m.content += '\n（已撤销）';
           delete m.undo;
           await saveDiscussion(d);
@@ -167,6 +224,8 @@ async function renderChat(root, id) {
     const body = el('div', { class: 'disc-text' }, inlineText((m.role==='assistant'?stripReasoning(m.content,{streaming:true}):m.content) || (m.streaming ? '…' : ''), getPrefs().emphasis !== false, getPrefs().dialogueTint !== false));
     const meta = [m.cost ? fmtMoney(m.cost) : '', m.error || ''].filter(Boolean).join(' · ');
     return el('div', { class: 'disc-msg ' + (m.role === 'user' ? 'me' : 'ai') + (m.error ? ' err' : '') }, body,
+      gallery(m.images),
+      Array.isArray(m.references) && m.references.length ? receipt(m.references) : null,
       ...(m.attachments || []).map(a => attachmentCard(a, { storyId: d.storyId, onChange: () => saveDiscussion(d).catch(e => toast(e.message)) })),
       meta ? el('div', { class: 'disc-meta', text: meta }) : null);
   }
@@ -205,37 +264,46 @@ async function renderChat(root, id) {
   const idleCbs = new Set();
   async function onSend() {
     if (ctrl || jobs) return;
+    if(loadingPhoto || attachBtn.disabled) return toast('附件仍在处理中');
     return onSendJob(onSendInner);
   }
   async function onSendJob(action) {
     jobs++;
-    try { return await action(); }
+    try { return await action(); } catch (e) { toast(e.message,5000); }
     finally { jobs--; if (!jobs) idleCbs.forEach((f) => { try { f(); } catch {} }); }
   }
   async function onSendInner() {
-    const text = ta.value.trim() || (d.pendingAttachments.length ? '请根据我勾选的附件内容进行讨论。' : '');
+    const original=ta.value;
+    const text = original.trim() || (d.pendingImages.length?'请结合这次附上的图片讨论。':'') || (d.pendingAttachments.length ? '请根据我勾选的附件内容进行讨论。' : '');
     if (!text) return;
     if (!conn) { toast('先在设置里添加一个连接'); return; }
-    const user = { role: 'user', content: text, attachments: d.pendingAttachments };
+    const references=await resolveRefs(scope,id,text,manual);
+    const user = { role: 'user', content: text, attachments: d.pendingAttachments,images:d.pendingImages };
     if (chatMessages({ messages: [...d.messages, user] }).reduce((n,m) => n + m.content.length, 0) > 200000) {
       toast('讨论资料超过20万字，请少选附件内容或关闭旧附件携带', 5000); return;
     }
-    const previous = d.pendingAttachments;
-    d.messages.push(user); d.pendingAttachments = [];
-    try { await saveDiscussion(d); } catch (e) { d.messages.pop(); d.pendingAttachments = previous; toast('保存失败，请重试', 4000); return; }
-    ta.value = '';
+    const restore=()=>{
+      d.pendingAttachments=[...user.attachments,...d.pendingAttachments];
+      d.pendingImages=[...user.images,...d.pendingImages];
+      drawPending();
+    };
+    d.messages.push(user); d.pendingAttachments = [];d.pendingImages=[];
+    try { await saveDiscussion(d); } catch (e) { d.messages.pop(); restore(); toast('保存失败，请重试', 4000); return; }
+    if (ta.value===original) ta.value = '';
     ta.dispatchEvent(new Event('input'));
     drawPending();
     if (d.messages.filter((m) => m.role === 'user').length === 1 && (!d.title || d.title === storyTitle)) d.title = text.slice(0, 18);
     const a = { role: 'assistant', content: '', streaming: true };
     d.messages.push(a);
     draw();
-    await saveDiscussion(d);
     let last = 0;
     try {
+      await saveDiscussion(d);
       const { system } = await buildDiscussContext(d);
       const msgs = chatMessages({ messages: d.messages.slice(0, -1) });
-      const r = await callModel(system, msgs, Number(conn.maxTokens) || 8000, (full) => {
+      if (user.images.length) msgs.at(-1).images=user.images;
+      if (references.length) a.references=references.map(({label,text})=>({label,text}));
+      const r = await callModel(system+referenceBlock(references), msgs, Number(conn.maxTokens) || 8000, (full) => {
         a.content = full;
         const node = feed.lastChild?.querySelector('.disc-text');
         if (node) node.replaceChildren(inlineText(full, getPrefs().emphasis !== false, getPrefs().dialogueTint !== false));
@@ -249,10 +317,11 @@ async function renderChat(root, id) {
       if (e?.message !== 'no conn') {
         a.content = e?.partial || a.content || '';
         a.error = e instanceof ApiError && e.kind === 'aborted' ? '已停止' : '出错：' + (e?.message || e);
-        if (!a.content.trim()) { d.messages.pop(); d.messages.pop(); ta.value = text; ta.dispatchEvent(new Event('input')); toast(a.error, 4000); }
+        if (!a.content.trim()) { d.messages.pop(); d.messages.pop(); restore(); ta.value = [text,ta.value].filter(Boolean).join('\n'); ta.dispatchEvent(new Event('input')); toast(a.error, 4000); }
       }
     }
     delete a.streaming;
+    if(d.messages.includes(a)) { manual=[];drawPending(); }
     await saveDiscussion(d);
     if (!destroyed) draw();
   }
@@ -325,6 +394,22 @@ async function renderChat(root, id) {
         b2.onclick = () => set('global');
         set(c.dest || 'story');
         dest = el('div', { class: 'segs' }, b1, b2);
+      }
+      if (d.storyId && (c.target === 'direction' || (c.target === 'memory' && c.field === 'threads'))) {
+        const guide = el('button',{class:'seg'},'持续引导');
+        const thread = el('button',{class:'seg'},'普通暗线');
+        const choose = (target) => {
+          c.target = target;
+          c.field = target === 'memory' ? 'threads' : '';
+          guide.classList.toggle('on',target === 'direction');
+          thread.classList.toggle('on',target === 'memory');
+          lbl.textContent = describeChange(c,state);
+        };
+        guide.onclick = ()=>{choose('direction');persist();};
+        thread.onclick = ()=>{choose('memory');persist();};
+        thread.disabled = !state?.cp;
+        choose(c.target);
+        dest = el('div',{class:'segs'},guide,thread);
       }
       const item = el('div', { class: 'card chg' },
         el('label', { class: 'chg-head' }, cb, lbl),
@@ -461,11 +546,16 @@ async function renderChat(root, id) {
       const s = sheet({ title: '每条消息都会带上的资料' });
       for (const p of parts) s.body.append(el('details', { class: 'card', style: { padding: '10px 12px' } }, el('summary', { style: { cursor: 'pointer', fontSize: '14px' }, text: `${p.label} · ${p.chars} 字` }), el('pre', { class: 'raw', text: p.text })));
       s.foot.remove();
-    } else if (k === 'go') go('play/' + encodeURIComponent(d.storyId));
+    } else if ((jobs || loadingPhoto) && ['pop','del'].includes(k)) return toast('请等当前操作结束');
+    else if (k === 'go') go('play/' + encodeURIComponent(d.storyId));
     else if (k === 'pop') {
+      if(d.pendingImages.length || d.pendingAttachments.length) return toast('请先处理待发送的附件');
       while (d.messages.length && d.messages[d.messages.length - 1].role !== 'user') d.messages.pop();
       const u = d.messages.pop();
-      if (u) { ta.value = u.content; ta.dispatchEvent(new Event('input')); }
+      if (u) {
+        d.pendingImages=Array.isArray(u.images)?u.images.filter(validPhoto):[];
+        d.pendingAttachments=u.attachments||[];drawPending();
+        ta.value = u.content; ta.dispatchEvent(new Event('input')); }
       await saveDiscussion(d);
       draw();
     } else if (k === 'rename') {

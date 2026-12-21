@@ -1,7 +1,9 @@
+import { cloudPanel } from '../cloud.js';
 import {readingColorsEditor} from '../reading-colors.js';
 // 墨游 · 设置：连接、默认规则、阅读、备份
 
-import { db, exportAll, importData, storageInfo } from '../db.js';
+import { importBackup } from './backup-import.js';
+import { db, exportAll, storageInfo } from '../db.js';
 import { el, uid, toast, sheet, saveFile, pickFile, APP_VERSION, promptText } from '../util.js';
 import { getConnections, getDefaultConnId, setDefaultConnId, getDefaultRules, getPrefs, setPrefs, connLabel, go, getModules, saveModules, MODULE_MODES, modulesFromMarkdown, modulesToMarkdown } from '../state.js';
 import { FORMAT_LABEL, normalizeUrl, guessFormat, testConnection, listModels } from '../api.js';
@@ -72,7 +74,7 @@ export async function render(root, { section }) {
     const defId = await getDefaultConnId();
 
     // ── 连接 ──
-    wrap.append(el('div', { class: 'section-title', text: 'API 连接' }));
+    wrap.append(el('div', { class: 'section-title', id:'sec-connections', text: 'API 连接' }));
     if (!conns.length) wrap.append(el('div', { class: 'card hint', style: { marginTop: 0 }, text: '还没有连接。点下面添加：需要接口地址、密钥和模型名。' }));
     for (const c of conns) {
       const isDef = c.id === defId || (!defId && c === conns[0]);
@@ -122,7 +124,7 @@ export async function render(root, { section }) {
         el('div', { class: 'field' }, el('label', { text: '转发口令' }), relayToken),
         el('div', { class: 'field' }, el('label', { text: '服务器地区' }), relayRegion),
         el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '启用服务器转发'), el('label', { class: 'switch' }, relayOn, el('span'))),
-        el('div', { class: 'hint', text: '切走或关掉网页后，正文仍可在服务器生成；完成后保留 30 分钟。口令不进备份。大陆服务器建议只转发国内可访问的中转站。' }),
+        el('div', { class: 'hint', text: '切走后正文和番外仍可生成。新版转发器遇到临时错误会重试，成功结果最多保留 24 小时，旧版通常为 30 分钟。口令不进备份。大陆服务器建议只转发国内可访问的中转站。' }),
         el('div', { class: 'row' }, relayTest, el('button', { class: 'btn primary', onclick: async () => {
           try { await saveRelay(readRelay()); relayResult.textContent = '已保存。每个连接可以单独开关转发。'; toast('转发设置已保存'); }
           catch (e) { relayResult.textContent = e.message; }
@@ -256,7 +258,7 @@ export async function render(root, { section }) {
     // ── 备份 ──
     const info = await storageInfo();
     const used = info.usage != null ? `已用 ${(info.usage / 1048576).toFixed(1)} MB` : '';
-    wrap.append(el('div', { class: 'section-title', text: '备份' }));
+    wrap.append(el('div', { class: 'section-title', id:'sec-backup', text: '备份' }));
     wrap.append(el('div', { class: 'card' },
       el('div', { class: 'row' },
         el('button', {
@@ -270,21 +272,19 @@ export async function render(root, { section }) {
         el('button', {
           class: 'btn small',
           onclick: async () => {
-            const f = await pickFile();
-            if (!f) return;
-            let data;
-            try { data = JSON.parse(f.text); } catch { toast('文件格式不对'); return; }
-            if (!confirm('导入后，同一个故事会被备份里的版本覆盖。继续？')) return;
-            try {
-              const r = await importData(data);
-              toast(`已导入 ${r.stories} 个故事${r.connections ? `、${r.connections} 个连接（需要重新填密钥）` : ''}` + (r.discussionsError ? '。讨论记录未能导入：'+r.discussionsError : ''), r.discussionsError ? 6000 : 2500);
-              draw();
-            } catch (e) { toast('导入失败：' + e.message, 4000); }
+            if (await importBackup()) await draw();
           },
-        }, '导入备份')
+        }, '导入备份'),
+        el('button',{class:'btn small',onclick:cloudPanel},'加密与云备份')
       ),
+      el('details',{},el('summary',{text:'旧版兼容备份'}),
+        el('div',{class:'hint',text:'长篇默认导出去重备份，需 0.6.16.85 或更新版本恢复。导入旧版时请选择兼容格式，文件较大。'}),
+        el('button',{class:'btn small',onclick:async()=>{
+          const data=await exportAll({compact:false});
+          await saveFile('墨游_兼容备份.json',JSON.stringify(data));
+        }},'导出兼容格式')),
       el('div', { class: 'hint' },
-        '导出的文件不含 API 密钥，可以放心传到别的设备或发给朋友。',
+        '全部备份含讨论、手机记录与图片。转交他人前请检查私人内容。',
         el('br'), [used, info.persisted === true ? '已开启持久存储' : info.persisted === false ? '系统未允许持久存储，记得常备份' : ''].filter(Boolean).join(' · '))
     ));
 
@@ -677,6 +677,7 @@ export async function render(root, { section }) {
 
   await draw();
   if (section === 'new') editConn(null);
+  if (section === 'backup') requestAnimationFrame(()=>document.getElementById('sec-backup')?.scrollIntoView({block:'start'}));
   if (section === 'fanwai') requestAnimationFrame(() => document.getElementById('sec-fanwai')?.scrollIntoView({ block: 'start' }));
   if (section === 'modules') requestAnimationFrame(() => document.getElementById('sec-modules')?.scrollIntoView({ block: 'start' }));
   media?.addEventListener('change',refreshColors);

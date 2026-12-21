@@ -1,9 +1,11 @@
+import { plotState, plotMemory, directionBlock, setPlot, liveDirections } from './plot.js';
+import { syncStructured } from './structured-memory.js';
 // 墨游 · 讨论：读某个故事（或全局）的设定和记忆来聊天，聊完整理成修改清单，确认后写回
 
 import { db } from './db.js';
 import { uid } from './util.js';
 import { getGlobalMemo, setGlobalMemo, getDefaultRules, getModules } from './state.js';
-import { cardText, applyCardState, latestCheckpoint, memoryText, protagonistText } from './prompt.js';
+import { branchCards,cardText, applyCardState, latestCheckpoint, memoryText, protagonistText } from './prompt.js';
 import { chaptersOf } from './fanwai.js';
 import { attachmentContext } from './attachments.js';
 import { stripReasoning, FINAL_OUTPUT_GUIDE } from './reasoning.js';
@@ -25,6 +27,7 @@ export async function saveDiscussion(d) {
 }
 export async function deleteDiscussion(id) {
   await db.del('kv', 'disc.' + id);
+  await db.del('kv', 'research.v1.' + id);
   const list = ((await db.kvGet('disc.index', null)) || []).filter((x) => x.id !== id);
   await db.kvSet('disc.index', list);
 }
@@ -65,11 +68,12 @@ export async function buildDiscussContext(d) {
     add('世界与角色设定', story.world ? '【世界与角色设定】\n' + story.world : '');
     add('开场', story.opening ? '【开场】\n' + story.opening : '');
     add('主角', protagonistText(story, path));
-    for (const c of (story.cards || []).filter((x) => x.name?.trim())) add('角色卡 · ' + c.name, cardText(applyCardState(c, cp?.mem)));
+    for (const c of branchCards(story,path).filter((x) => x.name?.trim())) add('角色卡 · ' + c.name, cardText(applyCardState(c, cp?.mem)));
     if (cp) {
-      add('前情档案', memoryText(cp.mem));
+      add('前情档案', memoryText(plotMemory(cp.mem, plotState(story,path))));
       if (cp.mem.unsure?.length) add('待确认', '〔存档员拿不准的〕\n' + cp.mem.unsure.map((x) => '- ' + x).join('\n'));
     }
+    add('持续引导',directionBlock(plotState(story,path)));
     const chs = chaptersOf(path);
     add('进度', `【进度】当前这条线一共 ${chs.length} 章${cp ? `，前情档案整理到第 ${cp.mem.upTo} 章` : '，还没有整理过前情档案'}。`);
     const n = Math.min(d.chapters || 0, chs.length);
@@ -85,7 +89,7 @@ export async function buildDiscussContext(d) {
     if (mods.length) add('规则模块库', '【规则模块库（各故事自己选择启用）】\n' + mods.map((m) => `〔${m.name}〕\n${(m.text || '').trim()}`).join('\n\n'));
     if (packNames.length) add('酒馆导入', '【从酒馆导入的预设和世界书（只列名字）】\n' + packNames.map((n) => '- ' + n).join('\n'));
     const stories = await db.all('stories');
-    if (stories.length) add('故事列表', '【用户现有的故事】\n' + stories.map((s) => `- ${s.title || '未命名'}：${(s.world || '').replace(/\s+/g, ' ').slice(0, 80)}`).join('\n'));
+    if (stories.length) add('故事列表', '【用户现有的故事】\n' + stories.map((s) => `- ${s.title || '未命名'}`).join('\n'));
   }
   parts.push({label:'最终输出要求',text:FINAL_OUTPUT_GUIDE});
   const system = parts.map((p) => p.text).join('\n\n');
@@ -101,9 +105,9 @@ export function chatMessages(d) {
 }
 
 // ───── 整理成修改 ─────
-const CARD_FIELDS = { initial: '初始设定', base: '底色', voice: '原话锚', forbid: '性格与底线', now: '当前状态', arc: '变化轨迹', relation: '关系档案' };
+const CARD_FIELDS = { publicProfile:'公开资料（仅可公开的外在表现与语气）', initial: '初始设定', base: '底色', voice: '原话锚', forbid: '性格与底线', now: '当前状态', arc: '变化轨迹', relation: '关系档案' };
 const MEM_FIELDS = { corrections: '勘误', irreversible: '不可逆的事', threads: '未决事项与暗线', knowledge: '信息差', items: '物品与信物', offscreen: '暗处动向' };
-const TARGET_LABEL = { world: '世界设定', opening: '开场', rules: '规则', card: '角色卡', newcard: '新角色卡', memory: '前情档案', newstory: '新故事' };
+const TARGET_LABEL = { direction:'持续引导', world: '世界设定', opening: '开场', rules: '规则', card: '角色卡', newcard: '新角色卡', memory: '前情档案', newstory: '新故事' };
 
 export function changesPrompt(d) {
   const story = !!d.storyId;
@@ -113,6 +117,7 @@ export function changesPrompt(d) {
 - "opening"：开场，op 只能 "replace"，text 是完整新开场。
 - "card"：修改已有角色卡，name 写角色名，field 取 ${Object.keys(CARD_FIELDS).join(' / ')}（${Object.values(CARD_FIELDS).join('、')}），追加 text。整理性格与底线时写通常的做法和缘由，不替玩家写“绝不”。
 - "newcard"：新角色，name 写名字，text 写初始设定。
+- "direction"：玩家已确定的后续剧情走向、关系发展、节奏或铺垫。用简短可持续执行的方向，保留触发条件和暂时不要发生的事。不得当作事实、暗线或永久规则重复写入。
 - "memory"：纠正或补充已经发生的剧情事实，field 取 ${Object.keys(MEM_FIELDS).join(' / ')}（${Object.values(MEM_FIELDS).join('、')}），纠错一律用 corrections。` : `可用的 target：
 - "rules"：所有故事通用的写作规则、偏好。text 写成一两条可以直接放进规则的话。
 - "newstory"：讨论里聊出了一个新故事，title 写故事名，text 写世界与角色设定，opening 写开场（可空）。`;
@@ -134,7 +139,7 @@ export function parseChanges(raw, isStory = true) {
   if (a < 0 || b <= a) throw new Error('模型没有按格式返回，可以再试一次');
   const j = JSON.parse(t.slice(a, b + 1));
   const arr = Array.isArray(j.changes) ? j.changes : [];
-  return arr.filter((c) => c && TARGET_LABEL[c.target] && (String(c.text || '').trim() || c.target === 'newstory')).slice(0, 6).map((c) => ({
+  return arr.filter((c) => c && (isStory || c.target !== 'direction') && TARGET_LABEL[c.target] && (String(c.text || '').trim() || c.target === 'newstory')).slice(0, 6).map((c) => ({
     id: uid(), target: c.target, op: c.op === 'replace' ? 'replace' : 'append',
     name: String(c.name || '').trim(), field: String(c.field || '').trim(), old: String(c.old || ''),
     text: String(c.text || '').trim(), title: String(c.title || '').trim(), opening: String(c.opening || '').trim(),
@@ -156,6 +161,7 @@ export function describeChange(c, s) {
     return `角色卡 · ${c.name} · ${CARD_FIELDS[c.field] || '初始设定'}`;
   }
   if (c.target === 'newcard') return `新角色卡 · ${c.name || '未命名'}`;
+  if (c.target === 'direction') return '导演 · 当前分支持续引导';
   if (c.target === 'memory') return cp ? `前情档案 · ${MEM_FIELDS[c.field] || '勘误'}` : '前情档案（还没整理过）→ 改写进世界设定';
   if (c.target === 'newstory') return `新故事 · ${c.title || '未命名'}`;
   return c.target;
@@ -174,7 +180,7 @@ export async function applyChanges(d, changes) {
   const s = d.storyId ? await loadStoryState(d.storyId) : null;
   const memo0 = await getGlobalMemo();
   let memo = memo0;
-  const undo = { at: Date.now(), discId: d.id, globalMemo: memo0, story: s ? JSON.parse(JSON.stringify(s.story)) : null, node: s?.cp ? JSON.parse(JSON.stringify(s.cp.node)) : null };
+  const undo = { at: Date.now(), discId: d.id, globalMemo: memo0, story:s?structuredClone(s.story):null, node:s?.cp?structuredClone(s.cp.node):null };
   let storyDirty = false;
   let nodeDirty = false;
 
@@ -185,7 +191,12 @@ export async function applyChanges(d, changes) {
     if (!s) continue;
     const story = s.story;
     story.cards = story.cards || [];
-    if (c.target === 'rules') { story.rules = appendText(story.rules, c.text); storyDirty = true; }
+    if (c.target === 'direction') {
+      if (!c.text.trim() || liveDirections(plotState(story,s.path)).some(x=>x.text===c.text.trim())) continue;
+      const [row] = setPlot(story,[{text:c.text}]);
+      (undo.plotVersions ||= []).push(row.version);
+      storyDirty = true;
+    } else if (c.target === 'rules') { story.rules = appendText(story.rules, c.text); storyDirty = true; }
     else if (c.target === 'world') {
       if (c.op === 'replace' && c.old && (story.world || '').includes(c.old)) story.world = story.world.replace(c.old, c.text);
       else story.world = appendText(story.world, c.text);
@@ -193,8 +204,9 @@ export async function applyChanges(d, changes) {
     } else if (c.target === 'opening') { story.opening = c.text; storyDirty = true; }
     else if (c.target === 'card' || c.target === 'newcard') {
       let card = story.cards.find((x) => x.name === c.name);
+      if(card && !branchCards(story,s.path).includes(card))throw Error('其他分支有同名自动卡，未写入。请先在原分支确认或改名');
       if (!card) {
-        card = { id: uid(), name: c.name || '未命名', aliases: '', core: false, initial: c.text, base: '', voice: '', forbid: '', arc: '', now: '', relation: '' };
+        card = { id: uid(), name: c.name || '未命名', aliases: '', core: false, publicProfile:c.field==='publicProfile'?c.text:'', initial: c.field==='publicProfile'?'':c.text, base: '', voice: '', forbid: '', arc: '', now: '', relation: '' };
         story.cards.push(card);
       } else {
         const f = CARD_FIELDS[c.field] ? c.field : 'initial';
@@ -204,23 +216,40 @@ export async function applyChanges(d, changes) {
           mem.cards = mem.cards || {};
           const cur = applyCardState(card, mem);
           mem.cards[card.name] = { ...(mem.cards[card.name] || {}), [f]: appendText(cur[f], c.text) };
+          delete mem.cards[card.name].brief;
           nodeDirty = true;
+          done.push(label);
+          continue;
         } else card[f] = appendText(card[f], c.text);
       }
       storyDirty = true;
     } else if (c.target === 'memory') {
       if (s.cp) {
         const f = MEM_FIELDS[c.field] ? c.field : 'corrections';
-        s.cp.mem[f] = [...(s.cp.mem[f] || []), c.text];
+        const m = s.cp.mem;
+        syncStructured(m,{...m,[f]:[...(m[f] || []), c.text]}, {from:m.upTo,to:m.upTo,branchId:s.cp.node.id});
         nodeDirty = true;
       } else { story.world = appendText(story.world, '【补充】' + c.text); storyDirty = true; }
     }
     done.push(label);
   }
+  // 撤销只还原这次改动过的字段，并保留后来添加的卡。
+  undo.after={};
+  if(memo!==memo0)undo.after.memo=memo;
+  if(storyDirty){
+    undo.after.fields=Object.fromEntries(['world','rules','opening'].filter(k=>s.story[k]!==undo.story[k]).map(k=>[k,s.story[k]]));
+    undo.after.cards=(s.story.cards||[]).filter(c=>JSON.stringify(c)!==JSON.stringify(undo.story.cards?.find(x=>x.id===c.id)));
+  }
+  if(nodeDirty)undo.after.checkpoint=s.cp.mem;
+  else undo.node=null;
+  if(!storyDirty)undo.story=null;
   await db.kvSet('disc.undo', undo);
   if (memo !== memo0) await setGlobalMemo(memo);
-  if (storyDirty) { s.story.updatedAt = Date.now(); await db.put('stories', s.story); }
-  if (nodeDirty) { s.cp.node.checkpoint = s.cp.mem; await db.put('nodes', s.cp.node); }
+  if(storyDirty)s.story.updatedAt=Date.now();
+  if(nodeDirty)s.cp.node.checkpoint=s.cp.mem;
+  if(storyDirty&&nodeDirty)await db.putStoryWithNode(s.story,s.cp.node,undo.node);
+  else if(storyDirty)await db.put('stories',s.story);
+  else if(nodeDirty)await db.put('nodes',s.cp.node);
   return { done, newStory };
 }
 
@@ -228,20 +257,33 @@ export async function getUndo() { return db.kvGet('disc.undo', null); }
 export async function undoLast() {
   const u = await getUndo();
   if (!u) return false;
-  await setGlobalMemo(u.globalMemo || '');
-  // 只恢复写回会动的字段：写回之后又玩了几章，当前位置和章数不跟着退回去
-  if (u.story) {
-    const cur = await db.get('stories', u.story.id);
-    if (cur) {
-      for (const k of ['rules', 'world', 'opening', 'cards']) cur[k] = u.story[k];
-      cur.updatedAt = Date.now();
-      await db.put('stories', cur);
+  const a=u.after;
+  if(!a)throw Error('旧版撤销记录无法核对后续修改，已保留现有内容');
+  const same=(x,y)=>JSON.stringify(x)===JSON.stringify(y);
+  const conflict=()=>{throw Error('这些内容后来又改过，为避免覆盖，已取消撤销');};
+  if('memo' in a && a.memo!==await getGlobalMemo())conflict();
+  const node=a.checkpoint&&await db.get('nodes',u.node.id);
+  if(a.checkpoint&&!same(node?.checkpoint,a.checkpoint))conflict();
+  if(a.fields){
+    const cur=await db.get('stories',u.story.id);
+    if(!cur)conflict();
+    for(const [k,v] of Object.entries(a.fields)){
+      if(cur[k]!==v)conflict();
+      cur[k]=u.story[k];
     }
+    for(const card of a.cards){
+      const idx=cur.cards.findIndex(x=>x.id===card.id);
+      if(idx<0||!same(cur.cards[idx],card))conflict();
+      const old=u.story.cards?.find(x=>x.id===card.id);
+      if(old)cur.cards[idx]=old;
+      else cur.cards.splice(idx,1);
+    }
+    if(u.plotVersions)cur.plotEvents=(cur.plotEvents||[]).filter(x=>!u.plotVersions.includes(x.version));
+    cur.updatedAt=Date.now();
+    await db.put('stories',cur);
   }
-  if (u.node) {
-    const cur = await db.get('nodes', u.node.id);
-    if (cur) { cur.checkpoint = u.node.checkpoint; await db.put('nodes', cur); }
-  }
+  if(node){node.checkpoint=u.node.checkpoint;await db.put('nodes',node);}
+  if('memo' in a)await setGlobalMemo(u.globalMemo||'');
   await db.del('kv', 'disc.undo');
   return true;
 }

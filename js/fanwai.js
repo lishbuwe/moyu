@@ -1,12 +1,14 @@
+import { plotState, plotMemory } from './plot.js';
 // 墨游 · 番外：模板、通用要求、每篇番外发给模型的内容
 // 番外不进正史：不写回剧情，也不会作为前情发给正文。
 
 import { db } from './db.js';
 import { uid } from './util.js';
 import { forContext, parseReply } from './parse.js';
-import { cardText, splitNames, protagonistText } from './prompt.js';
+import { branchCards,cardText, splitNames, protagonistText } from './prompt.js';
 import { recallPassages } from './recall.js';
-import { layeredMemory, recordsAt } from './structured-memory.js';
+import {applyResolutions} from './memory-links.js';
+import { layeredMemory, recordsAt,selectHistory,milestonesOn,historyBlocks } from './structured-memory.js';
 import { EMPHASIS_GUIDE } from './inline.js';
 import { stripReasoning, finalOutputGuide } from './reasoning.js';
 import { castNames, castText } from './extra-options.js';
@@ -118,6 +120,9 @@ export function buildExtraContext(story, opts) {
   const template = currentTemplate(opts.template);
   const scope = opts.scope && opts.scope !== 'follow' ? opts.scope : (template?.scope || 'all');
   const upto = chapters.filter((c) => c.no <= anchorNo);
+  const path=opts.path||[];
+  const end=path.findIndex(n=>n.id===upto.at(-1)?.id);
+  const anchorPath=!anchorNo?[]:end>=0?path.slice(0,end+1):path;
   const recent = recentN > 0 ? upto.slice(-recentN) : [];
   const pinnedSet = new Set(pinned.filter((no) => no <= anchorNo));
   const layout = layoutOf(template);
@@ -133,15 +138,20 @@ export function buildExtraContext(story, opts) {
   const recentMaterial = picked.filter((c) => !pinnedSet.has(c.no)).map(materialOf).join('\n\n');
   const pinnedMaterial = picked.filter((c) => pinnedSet.has(c.no)).map(materialOf).join('\n\n');
   const material = [recentMaterial, pinnedMaterial].filter(Boolean).join('\n\n');
-  const history = recordsAt(opts.historyPath || opts.path || [], anchorNo);
-  const memory = layeredMemory({ upTo: anchorNo, records: history }, [request, pov, castNames(opts.cast).join(' '), ...upto.slice(-2).map((c) => c.title)].join(' '),
-    { at: anchorNo, coreChars: 1800, stateChars: 700, retrieveChars: 3500 });
+  const history = recordsAt(opts.historyPath || opts.path || [], anchorNo,true).filter(r=>{
+    if(scope==='all')return true;
+    const knowers=r.knowers||[];
+    if(!knowers.length)return r.type!=='knowledge';
+    return knowers.includes('公开')||(scope==='char'&&pov&&knowers.includes(pov));
+  });
+  const memory = layeredMemory(plotMemory({ upTo: anchorNo, records: history }, plotState(story,anchorPath)), [request, pov, castNames(opts.cast).join(' '), ...upto.slice(-2).map((c) => c.title)].join(' '),
+    { at: anchorNo,pov, coreChars: 1800, stateChars: 700, retrieveChars: 3500 });
 
   // 角色卡：常驻的、视角角色、素材里被提到的
   const scan = material + '\n' + request + '\n' + pov + '\n' + castNames(opts.cast).join('\n');
-  const cards = (story.cards || []).filter((c) => c.name?.trim() && (!c.auto?.from || c.auto.from <= anchorNo) &&
+  const cards = branchCards(story,anchorPath).filter((c) => c.name?.trim() && (!c.auto?.from || c.auto.from <= anchorNo) &&
     (['chat','fic'].includes(layout) || [opts.cast?.owner,opts.cast?.partner,opts.cast?.subject].some(p=>p?.kind==='mixed') || c.core || c.name === pov || splitNames(c).some((n) => (n === c.name || n.length >= 2) && scan.includes(n))));
-  const pastCp = [...(opts.path || [])].reverse().find((n) => n.checkpoint?.upTo <= anchorNo)?.checkpoint;
+  const pastCp = [...anchorPath].reverse().find((n) => n.checkpoint?.upTo <= anchorNo)?.checkpoint;
   const presentNow = opts.atLiveHead ?? (Array.isArray(opts.historyPath) && opts.historyPath.filter((n) => n.role === 'assistant' && n.kind !== 'ooc').length <= anchorNo);
   const asOfCard = (c) => {
     if (presentNow) return c;
@@ -181,7 +191,7 @@ export function buildExtraContext(story, opts) {
   add('知情范围', '【知情范围】\n' + scopeText + (scope === 'all' ? '' : ' 正史和人设供作者理解前因后果。落到每个人的台词和行动时，依照此人在场所见、听闻和自身立场来写。'));
   for (const m of modules) add(`规则模块 · ${m.name}`, `【规则模块·${m.name}】\n${m.text.trim()}`);
   add('世界设定', story.world?.trim() ? '【世界设定】\n' + story.world.trim() : '');
-  add('主角', protagonistText(story, opts.path || []));
+  add('主角', protagonistText(story, anchorPath));
   if (memory.core) add('截至时间点的核心记忆', '【截至时间点已确认的核心记忆】\n' + memory.core);
   if (memory.state) add('当时的状态', '【当时未决事项和物品】\n' + memory.state);
   for (const c of cards) add(`角色卡 · ${c.name}`, cardText(asOfCard(c)));
@@ -192,11 +202,25 @@ export function buildExtraContext(story, opts) {
   add(`最近原文 · ${picked.length} 章`, recentMaterial ? '【时间点前最近原文】\n' + recentMaterial : '');
   if (passages.length) add('较早正文片段', passages.map(hit => '【第' + hit.chapter.no + '章】\n' + hit.quote).join('\n\n'));
   add('指定章节原文', pinnedMaterial ? '【手动指定的更早章节】\n' + pinnedMaterial : '');
-  if(layout) add('当前叙事修订（优先于旧模板冲突条款）',extraEditorial(layout,opts.cast));
+  if(layout) {
+    const editorial=PLAYBOOK_EDITORIAL[layout];
+    const current=extraEditorial(layout,opts.cast);
+    add('当前叙事修订（优先于旧模板冲突条款）',editorial && template?.text?.includes(editorial) ? current.slice(editorial.length) : current);
+  }
   add('最终输出要求',finalOutputGuide(opts.showThought));
   const budget = Number(opts.budgetChars) || 30000;
   let system = parts.map((p) => p.text).join('\n\n');
   const user = `请写这篇番外，篇幅大约 ${lenChars} 字（${lenLabel}篇）${lenChars >= 5000 ? '，要写足，不要提前收尾' : ''}。` + (request.trim() ? `\n这次的要求：${request.trim()}` : '') + (pov && scope !== 'char' ? `\n视角角色：${pov}` : '');
+  // 仅全知番外可参考私下同步的摘录。只在时间点及预算内选取，不把新材料带回旧章。
+  if(scope==='all'&&anchorNo>0&&recentN>0){
+    const available=budget-system.length-user.length-180;
+    const rows=applyResolutions(history,[...milestonesOn(anchorPath),...(opts.phone||[]).filter(r=>r.sourceTo<=anchorNo)],cards.map(c=>c.name));
+    const extra=historyBlocks(selectHistory(rows,{query:request,scene:recentMaterial.slice(-220),
+      present:[pov,...castNames(opts.cast)].filter(Boolean),chapter:anchorNo,known:[system],limit:Math.min(900,available)}));
+    if(extra.milestones)add('情感里程碑',extra.milestones);
+    if(extra.phone)add('手机 · 已同步',extra.phone);
+    system=parts.map(p=>p.text).join('\n\n');
+  }
   const excerpts = parts.find(p => p.label === '较早正文片段');
   if (excerpts && system.length + user.length > budget) {
     parts.splice(parts.indexOf(excerpts), 1);

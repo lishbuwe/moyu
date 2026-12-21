@@ -4,6 +4,7 @@ import { ensurePersist } from './db.js';
 import { loadPrefs } from './state.js';
 import { toast } from './util.js';
 import * as library from './views/library.js';
+import * as phone from './views/phone.js';
 import * as play from './views/play.js';
 import * as settings from './views/settings.js';
 import * as storyPage from './views/story.js';
@@ -49,10 +50,12 @@ async function route() {
   const token = ++routeToken;
   const h = location.hash.replace(/^#\/?/, '').replace(/\/+$/, '');
   const [name, arg, arg2] = h.split('/');
-  const key = h;
+  // 同一故事的手机只保留一个后台任务，论坛、旁观群共用它。
+  const key = name === 'phone' && arg ? 'phone/' + arg : h;
   let mod = library;
   const params = {};
   if (name === 'play' && arg) { mod = play; params.id = decodeURIComponent(arg); }
+  else if (name === 'phone' && arg) { mod=phone; params.id=decodeURIComponent(arg); params.entry=arg2; }
   else if (name === 'discuss') { mod = discussPage; params.id = arg ? decodeURIComponent(arg) : ''; }
   else if (name === 'settings') { mod = settings; params.section = arg || ''; }
   else if (name === 'memory' && arg) { mod = memoryPage; params.id = decodeURIComponent(arg); }
@@ -60,11 +63,11 @@ async function route() {
   else if (name === 'extra' && arg) { mod = extrasPage; params.id = decodeURIComponent(arg); params.extraId = arg2 ? decodeURIComponent(arg2) : ''; }
   else if (name === 'story' && arg && arg2 === 'cards') { location.replace('#/chars/' + arg); return; }
   else if (name === 'story' && arg) { mod = storyPage; params.id = decodeURIComponent(arg); params.tab = arg2 || 'setting'; }
-  // 进了哪个故事，底部的“游玩 / 角色 / 番外”就指向哪个故事
-  if (params.id && ['play', 'chars', 'extra', 'memory', 'story'].includes(name)) setCurrentStory(params.id);
+  // 进了哪个故事，底部的“正文 / 角色 / 番外”就指向哪个故事
+  if (params.id && ['phone','play', 'chars', 'extra', 'memory', 'story'].includes(name)) setCurrentStory(params.id);
 
   // 同一页又跳一次（比如刷新自己）：正在生成就别重来
-  if (current && current.key === key && needsPage(current)) { current.api?.show?.(); return; }
+  if (current && current.key === key && needsPage(current)) { current.api?.show?.(params); return; }
   // 后台还在写的那一页：直接拿回来
   if (parked.has(key)) {
     const entry = parked.get(key);
@@ -72,10 +75,11 @@ async function route() {
     entry.stopIdle?.(); entry.stopIdle = null;
     const prev = current;
     current = entry;
+    if(entry.el.parentNode!==root)root.insertBefore(entry.el,root.querySelector('#tabbar'));
     entry.el.classList.remove('parked');
     if (prev && prev !== entry) retire(prev);
     placeTabs(name);
-    entry.api.show?.();
+    entry.api.show?.(params);
     return;
   }
 
@@ -105,16 +109,16 @@ function placeTabs(name) {
   if (old) old.replaceWith(bar); else root.append(bar);
 }
 
-// 底部菜单（照老版）：故事 / 游玩 / 角色 / 番外 / 设置
+// 底部菜单：故事 / 正文 / 角色 / 番外 / 讨论 / 设置
 const TABS = [
   { key: 'home', icon: '📚', label: '故事', to: () => '' },
-  { key: 'play', icon: '📖', label: '游玩', story: true, to: (id) => 'play/' + encodeURIComponent(id) },
+  { key: 'play', icon: '📖', label: '正文', story: true, to: (id) => 'play/' + encodeURIComponent(id) },
   { key: 'chars', icon: '👤', label: '角色', story: true, to: (id) => 'chars/' + encodeURIComponent(id) },
   { key: 'extra', icon: '🎴', label: '番外', story: true, to: (id) => 'extra/' + encodeURIComponent(id) },
   { key: 'discuss', icon: '💬', label: '讨论', to: () => 'discuss' },
   { key: 'settings', icon: '⚙️', label: '设置', to: () => 'settings' },
 ];
-const TAB_OF = { '': 'home', play: 'play', memory: 'play', story: 'play', chars: 'chars', extra: 'extra', discuss: 'discuss', settings: 'settings' };
+const TAB_OF = { '': 'home', play: 'play', phone: 'extra', memory: 'play', story: 'play', chars: 'chars', extra: 'extra', discuss: 'discuss', settings: 'settings' };
 function tabBar(routeName) {
   const active = TAB_OF[routeName || ''] || '';
   const cur = getCurrentStory();
@@ -122,7 +126,7 @@ function tabBar(routeName) {
   bar.id = 'tabbar';
   for (const t of TABS) {
     const b = document.createElement('button');
-    // 后台还在写：游玩 / 番外 上亮个小点
+    // 后台还在写：正文 / 番外 上亮个小点
     const busy = [...parked.values()].some((p) => TAB_OF[p.name] === t.key);
     b.className = 'tab' + (t.key === active ? ' on' : '') + (t.story && !cur ? ' off' : '') + (busy ? ' busy' : '');
     b.dataset.tab = t.key;
@@ -191,7 +195,8 @@ async function start() {
   await route();
   ensurePersist();
   const local = ['localhost', '127.0.0.1'].includes(location.hostname);
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || local)) {
+  // 私密测试域名使用带版本号的资源目录，每次启动在线验证访问权限。
+  if (document.documentElement.dataset.channel !== 'beta' && 'serviceWorker' in navigator && (location.protocol === 'https:' || local)) {
     navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
   }
 }
@@ -234,6 +239,10 @@ window.addEventListener('moyu:refresh', async () => {
       current?.el.querySelector('.composer textarea')?.value.trim()) {
       refreshing = false;
       toast('有正在生成或未发送的内容，处理完成后再刷新', 4000); return;
+    }
+    if ((play.hasPlayDrafts() || phone.hasPhoneDrafts() || current?.api?.hasHiddenDraft?.()) &&
+        !confirm('其他页面还有未发送的正文、出戏或手机草稿。刷新会丢弃这些草稿，仍要刷新吗？')) {
+      refreshing = false;return;
     }
     const url = new URL(location.href);
     url.searchParams.set('refresh', Date.now().toString(36));

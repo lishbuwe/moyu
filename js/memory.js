@@ -1,13 +1,16 @@
+import {archiveCandidates,indexOrigins} from './memory-links.js';
+import { recallPassages } from './recall.js';
+import { plotState, plotMemory, liveDirections } from './plot.js';
 // 墨游 · 存档员：把新发生的剧情整理进前情档案
 // 档案挂在某一章的回复节点上（node.checkpoint）。回退、开分支时，自动用当前这条线上最近的那份。
 
 import { PROTAGONIST_FIELDS } from './protagonist.js';
 import { db } from './db.js';
 import { memoryRequest } from './memory-request.js';
-import { latestCheckpoint, inputBudgetChars, memoryText, applyCardState, splitNames, protagonistText } from './prompt.js';
+import { branchCards,latestCheckpoint, inputBudgetChars, memoryText, applyCardState, splitNames, protagonistText } from './prompt.js';
 import { chaptersOf } from './fanwai.js';
 import { normalizeUsage, computeCost, recordUsage } from './cost.js';
-import { ensureStructured, syncStructured, addEvents } from './structured-memory.js';
+import { checkedMilestones, ensureStructured, syncStructured, addEvents } from './structured-memory.js';
 import { continuityArchivePrompt, updateContinuity } from './continuity.js';
 
 export const BATCH = 10;          // 多章积压时恢复原有批量整理；逐章模式仍一次整理一章
@@ -68,8 +71,8 @@ function arcParts(arc) {
   return {early:rows.slice(0,split).join('\n'),recent:rows.slice(split).join('\n')};
 }
 
-export function archivistPrompt(story, prev, batch, path = [], syncProtagonist = true) {
-  const cards = (story.cards || []).filter((c) => c.name?.trim()).map((c) => {
+export function archivistPrompt(story, prev, batch, path = [], syncProtagonist = true, history = [], plotPath = path) {
+  const cards = branchCards(story,plotPath).filter((c) => c.name?.trim()).map((c) => {
     const s = applyCardState(c, prev);
     const arc = arcParts(s.arc);
     return [`· ${c.name}${c.aliases?.trim() ? '（' + c.aliases.trim() + '）' : ''}`,
@@ -85,6 +88,36 @@ export function archivistPrompt(story, prev, batch, path = [], syncProtagonist =
   for (const field of ['irreversible','corrections','items','threads','knowledge','offscreen','repeats','unsure']) {
     visible[field] = mutableFields.includes(field) ? (prev[field] || []).slice(-30) : recentRows(prev[field], 700);
   }
+  const plot = plotState(story,plotPath);
+  const directions = liveDirections(plot).map(r=>{
+    const at = plotPath.findIndex(n=>n.id === r.anchor);
+    const since = at < path.length ? from : from + plotPath.slice(path.length,at+1)
+      .filter(n=>n.role === 'assistant' && n.kind !== 'ooc' && n.text?.trim()).length;
+    return {...r,since};
+  }).filter(r=>r.since <= to);
+  const open = plotMemory(prev, plot);
+  const scene=batch.map(c=>c.text).join('\n');
+  const names=[story.protagonist?.name,...(story.cards||[]).map(c=>c.name)].filter(Boolean);
+  const dormant = [...new Set([...(open.threads || []).slice(0,-30), ...(open.records || [])
+    .filter(r=>r.column === 'threads' && r.dormant && r.invalidatedAt == null).map(r=>r.event)])];
+  // 每批轮看一组旧暗线，不把所有休眠记录都塞回正文。
+  const offset = dormant.length ? ((prev.runs || 0)*5) % dormant.length : 0;
+  const matching=archiveCandidates(dormant.map(event=>({event})),scene,names).slice(0,3).map(r=>r.event);
+  const oldThreads = [...new Set([...matching,...dormant.slice(offset),...dormant.slice(0,offset)])].slice(0,5);
+  const visibleThreads = (open.threads || []).slice(-30);
+  visible.threads = [...new Set([...oldThreads, ...visibleThreads])];
+  // 存档员核对旧信息差和物品。每栏最多四条，优先与本批有关的，另留轮询位。
+  for(const field of ['items','knowledge']){
+    const old=(prev.records||[]).filter(r=>r.column===field&&r.dormant&&r.invalidatedAt==null&&r.event);
+    if(!old.length)continue;
+    const offset=(prev.runs||0)%old.length;
+    const relevant=archiveCandidates(old,scene,names);
+    const chosen=recentRows([...new Set([old[offset],...relevant.slice(0,3).reverse()].map(r=>r.event))],350);
+    visible[field]=[...new Set([...chosen,...visible[field]])];
+  }
+  const oldEvidence = visible.threads.length && history.length ? recallPassages(
+    history, [], c=>c.text, {query:visible.threads.join(' '),context:'',people:[],changedScene:true,recentN:0}
+  ).map(hit=>'第'+hit.chapter.no+'章\n'+hit.quote).join('\n').slice(0,1100) : '';
   const briefCandidates = (prev.records || []).filter(r => r.invalidatedAt == null &&
     (r.irreversible || r.type === 'correction' || r.type === 'knowledge') &&
     typeof r.event === 'string' && r.event.length > 40 && !r.brief && !r.briefChecked);
@@ -96,10 +129,14 @@ export function archivistPrompt(story, prev, batch, path = [], syncProtagonist =
     remaining -= r.event.length;
     if (briefTargets.length === 4) break;
   }
+  // 给改约、取消等变更留出跨批次检索位，档案增长不会挤走本批正文。
+  const events=(prev.records||[]).filter(x=>x.column==='event'&&!x.irreversible&&x.invalidatedAt==null);
+  const relevantEvents=archiveCandidates(events,scene,names);
+  const candidates=recentRows([...new Set([...relevantEvents.slice(0,8),...events.slice(-16).reverse()])].reverse(),1400,r=>r.id+r.event.slice(0,130));
   const prevText = prev.upTo ? memoryText(visible) + (visible.unsure.length ? '\n〔待确认〕\n' + visible.unsure.join('\n') : '') : '（还没有，这是第一次整理）';
   return {
-    visible, briefTargets,
-    omitted: ['summaries','irreversible','corrections','unsure',...mutableFields].reduce((n,k)=>n+(prev[k]?.length || 0)-(visible[k]?.length || 0),0),
+    visible, briefTargets, directions, candidates,
+    omitted: ['summaries','irreversible','corrections','unsure',...mutableFields].reduce((n,k)=>n+Math.max(0,(prev[k]?.length || 0)-(visible[k]?.length || 0)),0),
     system: '你是这部文字互动小说的存档员。把新发生的剧情整理进前情档案：只记正文里确实发生的事，不脑补、不美化、不写感想；拿不准的放进“unsure”。只输出一个 JSON 对象，不要任何说明，也不要代码块标记。',
     user: [
       story.world?.trim() ? '【世界设定】\n' + story.world.trim().slice(0, 4000) : '',
@@ -107,17 +144,22 @@ export function archivistPrompt(story, prev, batch, path = [], syncProtagonist =
       cards ? '【角色卡（初始设定、原话、性格与底线、玩家填写的绝不这些不归你改；你只负责“当前状态”“变化轨迹”“关系档案”）】\n' + cards : '【角色卡】\n（还没有任何角色卡）',
       briefTargets.length ? '【补写旧核心事实简版】只处理下列 ID。保留否定、归属、时序与知情边界，40字内不能准确表达就留空。\n'+JSON.stringify(briefTargets) : '',
       '【已有的前情档案】\n' + prevText,
-      prev.records?.length ? '【近期可覆盖的结构化记忆 ID】\n' + prev.records.filter((x) => x.column === 'event' && !x.irreversible && x.invalidatedAt == null).slice(-80)
+      visible.threads.length ? '【逐条核对暗线】核对每一条旧承诺、约定和未触发提案。已发生、已兑现或被明确取消的，在 changes 写原条目和正文原句，next 留空。已触发但没走完的，next 只写剩下的事。不得原样再加，也不要因暂未提及就关闭。可补核旧章，但必须提供该章正文原句。' : '',
+      oldEvidence ? '【旧章候选，仅供核实此前已经走完的暗线】提及、回忆、猜测、将来打算都不足以证明兑现。不得写进本批新剧情。\n'+oldEvidence : '',
+      directions.length ? '【仅核对走向，不能记作事实或新增暗线】只有本批正文明确完成全部目标才返回对应 version、章号和原句。仅有迹象、仍在进行、长期风格要求都保留。\n' + JSON.stringify(directions.map(({version,text,since})=>({version,text,最早生效章:since}))) : '',
+      candidates.length ? '【可更新的结构化记忆 ID】\n' + candidates
         .map((x) => `${x.id}｜第${x.sourceFrom}${x.sourceTo !== x.sourceFrom ? '–' + x.sourceTo : ''}章｜${x.event.slice(0, 130)}`).join('\n') : '',
       story.memoryMode !== 'full' ? continuityArchivePrompt(prev.continuity) : '',
       `【新的剧情：第${from}–${to}章】\n` + batch.map(chapterBlock).join('\n\n'),
       '【请输出这个 JSON】\n' + JSON.stringify({
         summary: `第${from}–${to}章的剧情摘要，详略随实际变化。影响后续的选择、代价、信息差与关系转折写出前因和后果，必要时留一句原话；仅交代过渡的日常合成一句，平静的一段允许很短。无需逐章复述或凑字数`,
-        irreversible: ['这一段新增的不可逆的事：受伤、失去、承诺、人情、关系越线、身份暴露……一条一件；没有就空数组'],
+        milestones:[{chapter:from,people:['当事人姓名'],kind:'称呼/承诺/信物/默契/争执/和解/关系转折，选一个',tags:['该物或默契在口语里的2至4个短称、别称或指代词，不能补充事实'],called:'仅改称时填被称呼人的角色卡姓名',nickname:'称呼原词，须在引文中',event:'只记本批真正改变关系的瞬间，写清人物、起因、动作和意义，保留原称呼或私梗。不要推定感情。未兑现的约定也放入 threads，兑现或取消时用 changes 附结果原句。每条不超过100字，至多8条，无则空数组，不在其他栏重复',quote:'取该章正文连续原句6至160字，不能引用选项或弹幕'}],
+        irreversible: ['这一段新增的不可逆的事：受伤、失去、人情、关系越线、身份暴露……一条一件；没有就空数组'],
         ...(briefTargets.length ? {briefUpdates:[{id:'上述旧事实 ID',brief:'准确简版或空字符串'}]} : {}),
-        changes: [{field:'items/threads/knowledge/offscreen/repeats', old:'需要结束的旧条目，逐字复制', chapter:from, quote:'证明已解决或被替换的本批正文连续原句', next:'替代条目，已解决则空字符串'}],
+        ...(directions.length ? {completedDirections:[{version:'上列版本号',chapter:from,quote:'本批证明目标全部达成的连续正文原句，至少六字'}]} : {}),
+        changes: [{field:'items/threads/knowledge/offscreen/repeats', old:'需要结束的旧条目，逐字复制', chapter:from, quote:'证明已解决或被替换的正文连续原句，暗线也可引用上面的旧章候选', next:'替代条目，已解决则空字符串'}],
         items: ['新增或变化的物品、信物、特殊标记：谁给了谁什么、现在在谁手里'],
-        threads: ['仅新增的条目，修改或结束已有条目用 changes：未决事项、承诺、暗线、已选但未演绎完的行动，以及玩家明确保留的后续提案。标明发生状态与具体内容，不只记选项字母；未选且未保留的提案不列为待办，已经解决的删掉。资料没有对应内容时放 unsure，不脑补'],
+        threads: ['仅新增的条目，修改或结束已有条目用 changes：未决事项、承诺、暗线、已选但未演绎完的行动，以及正文已埋下的伏笔。玩家场外提出的后续走向不写入此栏。标明发生状态与具体内容，不只记选项字母；未选且未保留的提案不列为待办，已经解决的用 changes 关闭。资料没有对应内容时放 unsure，不脑补'],
         knowledge: ['仅新增的条目，修改或结束已有条目用 changes：重要的信息差，写成“某事：谁知道／谁不知道（从什么渠道知道）”，每条同时在 memories 中按完全相同的 event 原文给出 type=knowledge，必须填写 knowers，列明确知情者，只有无法确定时才留空数组。尤其写清主角自己知道什么'],
         memories: [{ event: '本章具体事件或改变的事实，一条一件；无法确定归属章节就留空', sourceChapter: from,
           brief:'不可逆事实可给40字内准确简版，保留限定条件；否则留空', people: ['涉及的人物，用角色卡名'], location: '地点，不确定则空字符串', items: ['物品和别名'], type: '关系/事实/承诺/物品/暗线',
@@ -129,6 +171,7 @@ export function archivistPrompt(story, prev, batch, path = [], syncProtagonist =
           aliases: '别名、别人对他的称呼，用顿号分开',
           core: '是不是主要角色：true 或 false',
           initial: '身份、外貌、怎么登场的、和主角的关系、对主角的初始态度',
+          publicProfile: '限公开场合可观察的说话习惯和外在表现，40字内，不写身份秘密、私下关系或原话，无依据留空',
           base: '从正文看出来的性格底色：遇事怎么反应、怎么说话',
           voice: '正文里他说过的有代表性的原话，原样摘，一行一句',
           forbid: '根据剧情写角色通常怎么做、在意什么，底线可以随经历变化；不要写成“绝不”或推断永久禁令；没有依据就留空',
@@ -194,7 +237,7 @@ const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2
 const txt = (v) => (Array.isArray(v) ? v.join('\n') : String(v ?? '')).trim();
 
 /** 存档员发现的新角色：自动建卡（不常驻、标“AI 新加”），存进故事，并通知打开着的页面 */
-async function addNewCharacters(story, j, from, to) {
+async function addNewCharacters(story, j, from, to,nodeId) {
   const list = Array.isArray(j.newCharacters) ? j.newCharacters : [];
   if (!list.length) return [];
   let base = null;
@@ -211,9 +254,9 @@ async function addNewCharacters(story, j, from, to) {
     if (splitNames({ name, aliases }).some((a) => known.has(a))) continue;
     const card = {
       id: newId(), name, aliases, core: x.core === true || x.core === 'true',
-      initial: txt(x.initial), base: txt(x.base), voice: txt(x.voice), forbid: txt(x.forbid),
+      publicProfile: txt(x.publicProfile).slice(0,80), initial: txt(x.initial), base: txt(x.base), voice: txt(x.voice), forbid: txt(x.forbid),
       arc: `第${from}–${to}章登场`, now: txt(x.now), relation: txt(x.relation),
-      auto: { from, to, at: Date.now() },
+      auto: { from, to, nodeId, at: Date.now() },
     };
     base.cards.push(card);
     splitNames(card).forEach((a) => known.add(a));
@@ -286,6 +329,13 @@ async function runLocalArchivist(story,nodes,path,conn,opts) {
   const onProgress = opts.onProgress || (() => {});
   let pendingId;
   try {
+    // 重整只在内存里忽略末份快照，成功后单次事务替换。中断时原档仍在。
+    if(opts.redo){
+      const at=path.findIndex(n=>n.id===opts.redo.id);
+      if(at<0||latestCheckpoint(path)?.node.id!==opts.redo.id)throw Error('请重新打开最新档案');
+      path=path.slice(0,at+1);
+      path[at]={...path[at],checkpoint:undefined};
+    }
     const chapters = {...pendingChapters(path), path};
     const first = chapters.pending[0];
     pendingId = first?.id;
@@ -302,7 +352,7 @@ async function runLocalArchivist(story,nodes,path,conn,opts) {
   }
 }
 
-async function runInner(story, nodes, { cp, upTo, pending, path }, conn, { signal, onBatchStart, onProgress = () => {}, minChapters = 1 } = {}) {
+async function runInner(story, nodes, { cp, upTo, pending, path, all }, conn, { signal, onBatchStart, onProgress = () => {}, minChapters = 1, redo } = {}) {
   if (pending.length < minChapters) return { written: [], from: 0, to: 0 };
   let prev = cp ? cp.mem : emptyMemory();
   ensureStructured(prev, cp?.node.id || '');
@@ -315,7 +365,7 @@ async function runInner(story, nodes, { cp, upTo, pending, path }, conn, { signa
     if (c) costSum = costSum && costSum.currency === c.currency ? { ...c, amount: costSum.amount + c.amount, est: costSum.est || c.est } : c;
     recordUsage({ kind, storyId: story.id, model: conn?.model || '', usage: u, cost: c });
   };
-  const batchSize = Number(story.memEvery) === 1 ? 1 : BATCH;
+  const batchSize = redo ? pending.length : Number(story.memEvery) === 1 ? 1 : BATCH;
   const budget = inputBudgetChars(conn);
   for (let i = 0; i < pending.length;) {
     const key = taskKey(story.id, pending[i].id);
@@ -327,9 +377,16 @@ async function runInner(story, nodes, { cp, upTo, pending, path }, conn, { signa
     onBatchStart(batch[0].id);
     const priorPath = path.slice(0, path.findIndex(node => node.id === batch[0].id)).map(node => nodes.get(node.id) || node);
     const source = {...story, protagonist:(await db.get('stories',story.id))?.protagonist || story.protagonist};
-    const makePrompt = () => archivistPrompt(source, prev, batch, priorPath, !saved || saved.protagonistSync === true);
+    const history = all.slice(0,batch[0].no-1).map(c=>({...c,node:nodes.get(c.id) || c}));
+    const makePrompt = () => {
+      const args = [source,prev,batch,priorPath,!saved || saved.protagonistSync === true];
+      const plotPath = path.slice(0,path.findIndex(n=>n.id === batch.at(-1).id)+1);
+      const prompt = archivistPrompt(...args,history,plotPath);
+      return history.length && prompt.system.length + prompt.user.length > budget ? archivistPrompt(...args,[],plotPath) : prompt;
+    };
     let p = makePrompt();
-    while (!saved && p.system.length + p.user.length > budget && batch.length > 1) {
+    if(redo&&batch.length!==pending.length)throw Error('请先完成上一次整理');
+    while (!redo && !saved && p.system.length + p.user.length > budget && batch.length > 1) {
       batch.pop();
       p = makePrompt();
     }
@@ -358,15 +415,28 @@ async function runInner(story, nodes, { cp, upTo, pending, path }, conn, { signa
     const review = [];
     for (const change of Array.isArray(j.changes) ? j.changes : []) {
       if (!change || !mutableFields.includes(change.field) || !p.visible[change.field].includes(change.old)) continue;
-      const chapter = batch.find(c=>c.no === change.chapter);
+      let chapter = batch.find(c=>c.no === change.chapter);
+      if (!chapter && change.field === 'threads' && !change.next && change.chapter < from) {
+        const record = prev.records?.find(r=>r.column === 'threads' && r.event === change.old && r.invalidatedAt == null);
+        if (record && Number.isInteger(change.chapter) && change.chapter >= record.sourceTo) chapter = all[change.chapter-1];
+      }
       const quote = String(change.quote || '').trim();
-      if (quote.length < 4 || !chapter?.text.includes(quote)) {
+      if (quote.length < (change.chapter < from ? 6 : 4) || !chapter?.text.includes(quote)) {
         review.push('待核实的变更：'+change.old);
         continue;
       }
       closed.set(change.field+'\n'+change.old,change);
     }
-    let m = merge(prev, j, from, to, story);
+    let m = merge(prev, j, from, to, {...story,cards:branchCards(story,[...priorPath,...batch])});
+    m.directionClosures = [];
+    for (const end of Array.isArray(j.completedDirections) ? j.completedDirections : []) {
+      const row = p.directions.find(r=>r.version === end?.version);
+      const chapter = batch.find(c=>c.no === end?.chapter);
+      const quote = String(end?.quote || '').trim();
+      if (row && chapter && chapter.no >= row.since && quote.length >= 6 && chapter.text.includes(quote)) {
+        m.directionClosures.push({id:row.id,version:row.version,chapter:chapter.no,quote});
+      }
+    }
     for (const field of mutableFields) {
       const retiring = [...closed.values()].filter(c=>c.field === field);
       if (retiring.length > (prev[field]?.length || 0)*0.3) review.push(...retiring.map(c=>'本批集中更新，请核对：'+c.old+'（依据：'+c.quote+'）'));
@@ -380,13 +450,16 @@ async function runInner(story, nodes, { cp, upTo, pending, path }, conn, { signa
     }
     if (story.memoryMode !== 'full') m.continuity = updateContinuity(prev.continuity, j, batch, nodes);
     m = await compressIfLong(m, conn, signal, track, key + '.compress');
-    syncStructured(m, m, { from, to, branchId: batch[batch.length - 1].id, metadata: j.memories });
+    syncStructured(m, m, { from, to, branchId: batch[batch.length - 1].id, metadata: Array.isArray(j.memories)?j.memories.filter(Boolean):[] });
     for (const field of mutableFields) {
       const dormant = new Set(m[field].slice(0,-30));
       for (const r of m.records) {
         if (r.column !== field) continue;
         const change = closed.get(field+'\n'+r.event);
-        if (change && r.invalidatedAt === to) r.invalidatedAt = change.chapter;
+        if (change && (r.invalidatedAt === to || (r.dormant && r.invalidatedAt == null))) {
+          r.invalidatedAt = change.chapter;
+          if (field === 'threads') r.resolution = {chapter:change.chapter,quote:change.quote,next:change.next || ''};
+        }
         if (r.sourceFrom === from && r.sourceTo === to && r.invalidatedAt == null) {
           const update = [...closed.values()].find(c=>c.field === field && c.next === r.event);
           if (update) r.sourceFrom = r.sourceTo = r.sourceChapter = update.chapter;
@@ -401,22 +474,33 @@ async function runInner(story, nodes, { cp, upTo, pending, path }, conn, { signa
       const record = m.records.find(r=>r.id === target.id && r.event === target.event && r.invalidatedAt == null);
       if (record) { record.brief = update.brief.trim(); record.briefChecked = true; }
     }
-    addEvents(m, j.memories, from, to, batch[batch.length - 1].id);
+    // 只接受本次确实给存档员看过的旧 ID，避免误伤无关事件。
+    const shownIds=new Set(p.candidates.map(r=>r.id));
+    const additions=(Array.isArray(j.memories)?j.memories:[]).filter(x=>typeof x?.event==='string')
+      .map(x=>({...x,replaces:Array.isArray(x.replaces)?x.replaces.filter(key=>shownIds.has(key)):[]}));
+    addEvents(m, additions, from, to, batch[batch.length - 1].id);
+    // 栏目和独立事件有时重复记录同一事实。只同步关闭有原文依据的完全匹配项。
+    for (const r of m.records) if (r.column === 'event' && r.invalidatedAt == null) {
+      const change = closed.get('threads\n'+r.event)||closed.get('knowledge\n'+r.event)||closed.get('items\n'+r.event);
+      if(change && r.sourceTo<=change.chapter){r.invalidatedAt=change.chapter;r.invalidatedBy=change.field==='threads'?'thread':change.field;}
+    }
     m.protagonistChanges = Object.fromEntries(Object.keys(PROTAGONIST_FIELDS).filter(field => typeof j.protagonistChanges?.[field] === 'string' && j.protagonistChanges[field].trim()).map(field => [field,j.protagonistChanges[field].trim()]));
     m.lastRun = { at: Date.now(), from, to, omitted:p.omitted, model: conn?.model || '', cost: costSum };
     const node = nodes.get(batch[batch.length - 1].id);
     if (!node) throw new Error(`无法保存第 ${to} 章，找不到章节节点`);
     signal?.throwIfAborted();
-    await db.put('nodes', { ...node, checkpoint: m });
+    const marks=await db.saveArchive(node,m,checkedMilestones(j.milestones,batch,nodes),redo?{redo:true,expected:redo.expected,headId:story.headId}:{});
     node.checkpoint = m;
+    if(marks)node.milestones=marks;
+    indexOrigins(nodes);
     await db.del('kv', key);
     await db.del('kv', key + '.compress');
-    newCards.push(...(await addNewCharacters(story, j, from, to)).map((c) => c.name));
+    newCards.push(...(await addNewCharacters(story, j, from, to,batch.at(-1).id)).map((c) => c.name));
 
     if (await archivePause(story.id, batch[0].id)) await db.del('kv', pauseKey(story.id, batch[0].id));
     i += batch.length;
     // 通知当前打开的页面：它手里的同一节点对象要补上这份档案，免得之后保存时把档案覆盖掉
-    try { window.dispatchEvent(new CustomEvent('moyu:checkpoint', { detail: { storyId: story.id, nodeId: node.id, mem: m } })); } catch {}
+    try { window.dispatchEvent(new CustomEvent('moyu:checkpoint', { detail: { storyId: story.id, nodeId: node.id, mem: m, milestones:node.milestones } })); } catch {}
     written.push(node);
     prev = m;
   }

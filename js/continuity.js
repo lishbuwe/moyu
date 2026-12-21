@@ -55,7 +55,7 @@ export function updateContinuity(previous, result, batch, nodes) {
   for (const value of Array.isArray(result.closeLines) ? result.closeLines.slice(0, 12) : []) {
     if (verified(value)) lines.delete(value.id);
   }
-  return { scenes: [...scenes.values()].slice(-100), lines: [...lines.values()].slice(-60) };
+  return { scenes: [...scenes.values()].slice(-100), lines: [...lines.values()] };
 }
 
 // 未整理的章节和没有场景标记的旧存档，先识别明确的换场文字。
@@ -96,8 +96,8 @@ export function continuityPlan(story, path, checkpoint, namesOf, { recentN = 2, 
   }
   const visibleScene = chapters.slice(sceneAt);
   const scene = visibleScene.slice(-recentN);
-  // 对话里谈到的人未必在场。场景判断只看最近正文的叙述和本轮导演指令。
-  const narration = text => (text || '').replace(/“[^”]*”|「[^」]*」/gu,' ');
+  // 对话里谈到的人未必在场。优先看近期叙述、导演指令和本轮直接呼唤。
+  const narration = text => (text || '').replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu,' ');
   const current = [narration(latestUser?.text),latestUser?.director,extra,...scene.flatMap(c=>[narration(c.user?.text),narration(body(c))])].filter(Boolean).join('\n');
   const byId = chapterIndex(chapters);
   const aliases = new Map((story.cards || []).map((card) => [card.name, namesOf(card)]));
@@ -107,18 +107,29 @@ export function continuityPlan(story, path, checkpoint, namesOf, { recentN = 2, 
     text.split(/[^\p{L}\p{N}]+/u).includes(name);
   const mentioned = (name, text) => name && name !== protagonist && (aliases.get(name) || [name]).some((alias) =>
     alias && (alias.length >= 2 ? text.includes(alias) : alias === name && singleName(text,alias)));
-  const present = (name) => mentioned(name, current);
+  // “小周，你听我说”是呼唤。“小周今天来过吗”只是提及。
+  const calls=[...String(latestUser?.text||'').matchAll(/[“「"]\s*([^，,！!？?、”」"\s]{1,16})\s*(?:[，,！!]|[？?][”」"])/gu)].map(m=>m[1]);
+  const directCalls=[...String(latestUser?.text||'').matchAll(/[“「"]([^”」"]+)(?:[”」"]|$)/gu)].map(m=>m[1]);
+  const present = (name) => mentioned(name,current) || (aliases.get(name)||[name]).some(a=>calls.includes(a)||
+    directCalls.some(part=>part.split(/[”」"]/)[0].split(/[，,！!。]/).some(segment=>{
+      const s=segment.trim();
+      return s===a||(s.startsWith(a)&&/^[你您]/.test(s.slice(a.length)));
+    })));
   const presentNames = [...aliases.keys()].filter(present);
   const excerpts = [];
   for (const chapter of chapters) for (const quote of Array.isArray(chapter.node.continuityPins) ? chapter.node.continuityPins : []) {
     if (quoteIn(body(chapter), quote)) excerpts.push({ chapter, quote, pinned: true });
   }
-  for (const line of (archive?.lines || []).slice(-3)) {
-    if (!line.people?.some(present)) continue;
-    const refs = line.refs || [];
-    if (chapters.length - (byId.get(refs.at(-1)?.nodeId)?.no ?? -Infinity) >= 15 || !refs.length || !refs.every((ref) => quoteIn(body(byId.get(ref.nodeId)), ref.quote))) continue;
+  const relevant=(archive?.lines||[]).filter(line=>{
+    if(!line.people?.some(present)||!line.refs?.length)return false;
+    const source=byId.get(line.refs.at(-1).nodeId);
+    return source&&line.refs.every(ref=>quoteIn(body(byId.get(ref.nodeId)),ref.quote));
+  });
+  const relevantHere=relevant.filter(line=>line.people.every(name=>name===protagonist||present(name)));
+  for(const line of relevantHere.slice(-3)){
+    const refs=line.refs;
     for (const [index, ref] of refs.entries()) {
-      excerpts.push({ chapter: byId.get(ref.nodeId), quote: ref.quote, detail: index === refs.length - 1 ? line.detail : '' });
+      excerpts.push({ chapter: byId.get(ref.nodeId), quote: ref.quote, openLine:true, detail: index === refs.length - 1 ? line.detail : '' });
     }
   }
   excerpts.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || b.chapter.no - a.chapter.no);
@@ -134,11 +145,6 @@ export function continuityPlan(story, path, checkpoint, namesOf, { recentN = 2, 
     return { chapter, score: presentNames.filter((name) => mentioned(name, text)).length };
   }).filter(row => !lean || row.score > 0).sort((a, b) => b.score - a.score || b.chapter.no - a.chapter.no).map(({ chapter }) => chapter);
   return {
-    chapters, scene, presentNames, body, activeLines: lean ? (archive?.lines || []).filter(line => {
-      const ref = line.refs?.at(-1);
-      const source = byId.get(ref?.nodeId);
-      return source && chapters.length - source.no < 15 && quoteIn(body(source), ref.quote) &&
-        line.people?.length && line.people.every(name => name === protagonist || present(name));
-    }).slice(-3) : [], excerpts: [...excerpts, ...automatic], pending, pendingRanked,
+    chapters, scene, presentNames, body, activeLines: lean ? relevantHere.slice(-3) : [], excerpts: [...excerpts, ...automatic], pending, pendingRanked,
   };
 }

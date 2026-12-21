@@ -1,10 +1,13 @@
 // 墨游 · 角色：照老版的“登场人物”卡片；点开看全部，编辑在弹出层里
 
+import { showJournal } from './journal.js';
+import { openGuest } from './guest-editor.js';
+import { forgetPermit, validateGuestName } from '../guests.js';
 import { db } from '../db.js';
 import { el, uid, toast, sheet, pickRawFile, saveFile } from '../util.js';
 import { connLabel, resolveConnection, go, setCurrentStory, watchStory, PLAY_KEYS } from '../state.js';
 import { pageRequest } from '../memory-request.js';
-import { applyCardState, latestCheckpoint, memoryText, splitNames } from '../prompt.js';
+import { branchCards,applyCardState, latestCheckpoint, memoryText, splitNames } from '../prompt.js';
 import { chaptersOf } from '../fanwai.js';
 import { normalizeUsage, computeCost, recordUsage } from '../cost.js';
 import { loadStoryState } from '../discuss.js';
@@ -58,7 +61,7 @@ async function readCardFile() {
 }
 
 export async function render(root, { id }) {
-  const story = await db.get('stories', id);
+  let story = await db.get('stories', id);
   if (!story) { toast('找不到这个故事'); setCurrentStory(null); go(''); return; }
   story.cards = story.cards || [];
   const nodes = new Map((await db.byStory(id)).map((n) => [n.id, n]));
@@ -71,6 +74,12 @@ export async function render(root, { id }) {
     try { await db.put('stories', story); } catch { toast('保存失败'); }
   };
   const cp = () => latestCheckpoint(pathTo(nodes, story.headId));
+  const guestEditor = c => openGuest(story, c, fresh=>{
+    if (!fresh || destroyed) return;
+    unwatch();story=fresh;
+    unwatch=watchStory(story,null,PLAY_KEYS);
+    draw();
+  }).catch(e=>toast(e.message));
   const stateOf = (c) => {
     const m = cp();
     const s = memoryCard(m?.mem, c.name);
@@ -106,8 +115,10 @@ export async function render(root, { id }) {
         c.auto ? el('span', { class: 'badge ai', text: 'AI 新加' }) : null,
         el('span', { style: { flex: 1 } }),
         el('button', { class: 'btn small ghost', onclick: (e) => { e.stopPropagation(); editCard(c); } }, '编辑')),
+      c.guest ? el('div',{class:'row'}, el('span',{class:'hint'},'来自《'+c.guest.title+'》 · 第 '+c.guest.cutoff+' 章'),
+        el('button',{class:'btn small',onclick:()=>guestEditor(c)},'更新客串')) : null,
       c.aliases?.trim() ? el('div', { class: 'npc-alias', text: '也叫 ' + c.aliases.trim() }) : null,
-      c.auto ? el('div', { class: 'npc-alias', text: `整理第 ${c.auto.from}–${c.auto.to} 章时自动建的，点“编辑”过目、保存后这个标记就去掉` }) : null,
+      c.auto ? el('div', { class: 'npc-alias', text: `整理第 ${c.auto.from}–${c.auto.to} 章时自动建的，编辑保存后去掉标记并在所有分支通用` }) : null,
       desc ? el('div', { class: 'npc-desc' + (isOpen ? '' : ' clamp'), text: isOpen ? (c.initial || c.base || '').trim() : desc }) : null,
       memo('当前状态与称呼', s.now, { badge: s.from ? `第 ${s.from} 章整理` : '', clamp: !isOpen }),
       ...(isOpen ? [
@@ -122,6 +133,7 @@ export async function render(root, { id }) {
         ...[forbidN ? el('span', { class: 'tag', text: `性格与底线 ${forbidN} 条` }) : null,
           voiceN ? el('span', { class: 'tag', text: `原话锚 ${voiceN} 句` }) : null].filter(Boolean),
         el('span', { style: { flex: 1 } }),
+        el('button', { class: 'chip', onclick:()=>showJournal(id,c).catch(e=>toast(e.message)) }, '手账'),
         el('button', { class: 'npc-more', onclick: toggle }, isOpen ? '收起' : '展开全部')));
   }
 
@@ -421,18 +433,21 @@ export async function render(root, { id }) {
 
   function draw() {
     wrap.replaceChildren();
-    wrap.append(pendingBar(), protagonistEl());
+    wrap.append(pendingBar(), protagonistEl(),
+      el('button',{class:'btn block',style:{marginBottom:'12px'},onclick:()=>guestEditor(null)},'＋ 跨世界客串'));
     const m = cp();
     if (m && story.cards.some((c) => m.mem.cards?.[c.name])) {
       wrap.append(el('div', { class: 'hint', style: { margin: '0 2px 12px' } },
         `当前状态、变化轨迹、关系档案跟着前情档案走（整理到第 ${m.mem.upTo} 章）。`,
         el('a', { href: 'javascript:void 0', onclick: () => go('memory/' + encodeURIComponent(id)) }, '看记忆')));
     }
-    if (!story.cards.length) {
+    const active=branchCards(story,pathTo(nodes,story.headId));
+    if (!active.length) {
       wrap.append(el('div', { class: 'empty', style: { padding: '28px 8px' } }, '还没有角色卡。', el('br'), '可以手动建，也可以让 AI 先从世界设定和玩过的剧情里拆一版草稿。'));
     }
-    const core = story.cards.filter((c) => c.core);
-    const rest = story.cards.filter((c) => !c.core);
+    const core = active.filter((c) => c.core);
+    const rest = active.filter((c) => !c.core);
+    if(active.length<story.cards.length)wrap.append(el('div',{class:'hint',text:'其他分支自动建立的角色卡已隐藏。回原分支编辑并保存后，可以跨分支使用。'}));
     if (core.length) wrap.append(el('div', { class: 'section-title', text: rest.length ? '常驻' : '登场人物' }), ...core.map(cardEl));
     if (rest.length) wrap.append(el('div', { class: 'section-title', text: core.length ? '被提到才出场' : '登场人物' }), ...rest.map(cardEl));
     wrap.append(
@@ -454,7 +469,7 @@ export async function render(root, { id }) {
   };
   window.addEventListener('moyu:checkpoint', onCheckpoint);
   window.addEventListener('moyu:cards', onCards);
-  const unwatch = watchStory(story, null, PLAY_KEYS);
+  let unwatch = watchStory(story, null, PLAY_KEYS);
 
   function editCard(existing, incoming = null) {
     const isNew = !existing;
@@ -511,8 +526,13 @@ export async function render(root, { id }) {
         class: 'btn danger', style: { marginRight: 'auto' },
         onclick: async () => {
           if (!confirm(`删除「${c.name || '这个角色'}」的角色卡？`)) return;
+          const prev=story.cards;
           story.cards = story.cards.filter((x) => x.id !== draftId);
-          await saveNow(); s.close(); redraw();
+          story.updatedAt=Date.now();
+          try { await db.put('stories',story); }
+          catch(e){story.cards=prev;toast(e.message);return;}
+          if (c.guest) await forgetPermit(id,draftId);
+          s.close(); redraw();
         },
       }, '删除'),
       el('button', { class: 'btn ghost', onclick: () => s.close() }, '取消'),
@@ -534,6 +554,8 @@ export async function render(root, { id }) {
               throw new Error('已有同名角色，请修改名字或打开对应的卡导入');
             }
             const updated = { ...target, ...fields, id: draftId, updatedAt: Date.now() };
+            if (target?.guest || cards.some(c=>c.guest && c.id!==draftId && splitNames(c).some(n=>splitNames(updated).includes(n))))
+              validateGuestName(fresh.story,updated);
             delete updated.auto;
             fresh.story.cards = target ? cards.map((x) => x.id === draftId ? updated : x) : [...cards, updated];
             fresh.story.updatedAt = Date.now();
@@ -543,9 +565,11 @@ export async function render(root, { id }) {
               if (m?.node.id !== checkpoint.node.id) throw new Error('前情档案已变化，请重新打开角色卡');
               const { now, arc, relation } = updated;
               if (target.name !== updated.name && memoryCard(checkpoint.mem, updated.name)) throw new Error('前情档案已有同名角色');
+              const previous=structuredClone(checkpoint.node);
               checkpoint.mem.cards = { ...checkpoint.mem.cards, [updated.name]: { ...state, now, arc, relation } };
+              if(now!==state.now||relation!==state.relation||arc!==state.arc)delete checkpoint.mem.cards[updated.name].brief;
               if (target.name !== updated.name) delete checkpoint.mem.cards[target.name];
-              await db.putStoryWithNode(fresh.story, checkpoint.node);
+              await db.putStoryWithNode(fresh.story, checkpoint.node,previous);
               nodes.set(checkpoint.node.id, checkpoint.node);
             } else await db.put('stories', fresh.story);
             story.cards = fresh.story.cards;

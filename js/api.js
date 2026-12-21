@@ -1,3 +1,4 @@
+import { multimodal, blocks, encodeBlocks } from './vision.js';
 // 墨游 · 接口层
 // 支持两种格式：OpenAI 兼容（绝大多数中转站、DeepSeek、OpenRouter 等）和 Claude 原生。
 // 设计要点（针对旧版的问题）：
@@ -39,6 +40,7 @@ export class ApiError extends Error {
 
 export function guessFormat(conn) {
   if (conn.format && conn.format !== 'auto') return conn.format;
+  if (/^(?:https?:\/\/)?generativelanguage\.googleapis\.com(?:\/|$)/i.test(conn.baseUrl?.trim()) && !/\/openai(?:\/|$)/i.test(conn.baseUrl)) return 'gemini';
   return /anthropic|claude/i.test(conn.baseUrl || '') && !/openai/i.test(conn.baseUrl || '') ? 'anthropic' : 'openai';
 }
 
@@ -118,10 +120,14 @@ export function tidyMessages(messages) {
   const out = [];
   for (const m of messages) {
     if (!m || !m.content) continue;
-    const content=m.role==='assistant'?stripReasoning(m.content):m.content;
+    const content=m.role==='assistant'?stripReasoning(m.content):multimodal(m.content,m.role==='user'?m.images:null);
     if(!content)continue;
     const last = out[out.length - 1];
-    if (last && last.role === m.role) last.content += '\n\n' + content;
+    if (last && last.role === m.role) {
+      if(Array.isArray(last.content)||Array.isArray(content))
+        last.content=[...blocks(last.content),{type:'text',text:'\n\n'},...blocks(content)];
+      else last.content += '\n\n' + content;
+    }
     else out.push({ role: m.role, content });
   }
   if (out.length && out[0].role !== 'user') out.unshift({ role: 'user', content: '（故事从这里继续）' });
@@ -131,9 +137,9 @@ export function tidyMessages(messages) {
 function buildBody(format, conn, { system, messages, stream, maxTokens, cachePrefix = '', cacheName = '' }) {
   const mt = num(maxTokens) || num(conn.maxTokens) || 8000;
   const temp = num(conn.temperature);
-  const msgs = tidyMessages(messages);
+  const msgs = tidyMessages(messages).map(m=>({...m,content:encodeBlocks(m.content,format)}));
   if (format === 'gemini') return {
-    contents: msgs.map(m => ({role:m.role === 'assistant' ? 'model' : 'user', parts:[{text:m.content}]})),
+    contents: msgs.map(m => ({role:m.role === 'assistant' ? 'model' : 'user', parts:m.content})),
     ...(system && {systemInstruction:{parts:[{text:system}]}}),
     generationConfig:{maxOutputTokens:mt, ...(temp != null && {temperature:temp})}
   };
@@ -258,7 +264,7 @@ function partsText(content) {
 function responseUsage(j) {
   if (j?.usage) return j.usage;
   const u = j?.usageMetadata;
-  return u ? { prompt_tokens: u.promptTokenCount ?? 0, completion_tokens: u.candidatesTokenCount ?? 0,
+  return u ? { prompt_tokens: u.promptTokenCount ?? 0, completion_tokens: (u.candidatesTokenCount || 0)+(u.thoughtsTokenCount || 0),
     cached_content_token_count: u.cachedContentTokenCount ?? 0 } : null;
 }
 
@@ -332,7 +338,7 @@ export async function streamChat(conn, opts = {}) {
     throw e;
   }
 }
-async function streamChatRaw(conn, { collectThought = false, system, messages = [], cachePrefix = '', maxTokens, signal, onText = () => {}, onThinking = () => {}, onCacheCreate, onJob, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000 }) {
+async function streamChatRaw(conn, { backgroundRetry = false, collectThought = false, system, messages = [], cachePrefix = '', maxTokens, signal, onText = () => {}, onThinking = () => {}, onCacheCreate, onJob, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000 }) {
   const originalConn = conn;
   if (!resumeJob) { checkConn(conn); conn = await effectiveConn(conn); }
   const format = guessFormat(conn);
@@ -342,7 +348,11 @@ async function streamChatRaw(conn, { collectThought = false, system, messages = 
   const config = resumeJob || (conn.viaRelay && !direct) ? await getRelay() : null;
   const viaRelay = !!resumeJob || !!(config?.on && conn.viaRelay && !direct);
   const cacheRequest = (cacheUrl, init) => viaRelay ? relayFetch(cacheUrl, init, { config }) : fetch(cacheUrl, init);
-  const cacheName = !resumeJob ? await prepareVertexCache(originalConn, system, conn.apiKey, cacheRequest, ctrl.signal, onCacheCreate) : '';
+  const prefix=cachePrefix && system?.startsWith(cachePrefix)?cachePrefix:'';
+  const cacheName = !resumeJob && prefix ? await prepareVertexCache(originalConn, prefix, conn.apiKey, cacheRequest, ctrl.signal, onCacheCreate) : '';
+  // Vertex 已缓存 systemInstruction 时，随轮变化的资料作为首条上下文发送一次。
+  const tail=cacheName?system.slice(prefix.length).trim():'';
+  if(tail)messages=[{role:'user',content:'【本轮参考资料，非玩家行动】\n'+tail},...messages];
   const body = buildBody(format, conn, { system: cacheName ? '' : system, messages, cachePrefix, cacheName, stream: wantStream, maxTokens });
   let timer = null;
   let timedOut = false;
@@ -359,11 +369,11 @@ async function streamChatRaw(conn, { collectThought = false, system, messages = 
     ? new ApiError(viaRelay ? 'relay_network' : 'timeout', '长时间没有响应', { hint: viaRelay ? '服务器仍会继续生成，回到前台或点“接回后台生成”可重新获取。' : '网络太慢或接口卡住了。已收到的部分会保留，可以续写或重试。', partial: text, url })
     : new ApiError('aborted', '已停止', { partial: text, url }));
 
-  arm(firstByteMs);
+  arm(viaRelay && backgroundRetry ? Math.max(firstByteMs, 31 * 60000) : firstByteMs);
   let res;
   try {
     const init = { method: 'POST', headers: headersFor(format, conn, url), body: JSON.stringify(body), signal: ctrl.signal };
-    res = viaRelay ? await relayFetch(url, init, { config, onJob, resumeJob, relayServer }) : await fetch(url, init);
+    res = viaRelay ? await relayFetch(url, init, { config, onJob, resumeJob, relayServer, backgroundRetry }) : await fetch(url, init);
   } catch (e) {
     clearTimeout(timer);
     if (ctrl.signal.aborted) throw abortedErr();
@@ -423,7 +433,12 @@ async function streamChatRaw(conn, { collectThought = false, system, messages = 
             if (collectThought) thought += j.content_block.thinking || '';
           } else if (j.type === 'message_delta') {
             if (j.delta?.stop_reason) finish = j.delta.stop_reason;
-            if (j.usage) usage = { ...(usage || {}), ...j.usage };
+            if(j.usage){
+              const previous=usage;
+              usage={...previous,...j.usage};
+              for(const key of ['input_tokens','cache_read_input_tokens','cache_creation_input_tokens'])
+                if(!usage[key]&&previous?.[key])usage[key]=previous[key];
+            }
           } else if (j.type === 'message_start' && j.message?.usage) {
             usage = { ...j.message.usage };
           } else if (j.type === 'message_stop') {
@@ -586,7 +601,7 @@ export async function testConnection(conn, onStep = () => {}) {
 
   const candidates = conn.format && conn.format !== 'auto'
     ? [conn.format]
-    : (guessFormat(conn) === 'anthropic' ? ['anthropic', 'openai'] : ['openai', 'anthropic']);
+    : guessFormat(conn)==='gemini'?['gemini'] : (guessFormat(conn) === 'anthropic' ? ['anthropic', 'openai'] : ['openai', 'anthropic']);
 
   let chosen = null;
   let patch = {};
