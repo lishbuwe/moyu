@@ -1,4 +1,5 @@
-import {noteState,noteText} from './chat-notes.js';
+import {guessFormat} from './api.js';
+import {noteState,noteText,chatKey} from './chat-notes.js';
 import { chatHistory,chatScene,chatProfile,sharedHistory } from './phone-memory.js';
 import { db } from './db.js';
 import { uid } from './util.js';
@@ -117,22 +118,26 @@ export function mobilePrompt(s,{app='wx',room,post,topic='',incoming=false,regen
   if(pub&&!room&&!cast.length) task+='\n可以加入陌生网友，使用 {"name":"原创网名","text":"内容"}，不使用玩家昵称。';
   return {system,task,actors,count};
 }
-function decode(text) {
-  const raw=text.trim().replace(/^~~~(?:json)?\s*/i,'').replace(/~~~$/,'');
+function decode(text,chat) {
+  const raw=text.trim().replace(/^(?:~~~|```)(?:json)?\s*/i,'').replace(/(?:~~~|```)$/,'').trim();
   let obj;
-  try {obj=JSON.parse(raw.slice(raw.indexOf('{'),raw.lastIndexOf('}')+1));} catch {}
+  try {
+    if(chat && raw.startsWith('['))obj={messages:JSON.parse(raw)};
+    else obj=JSON.parse(raw.slice(raw.indexOf('{'),raw.lastIndexOf('}')+1));
+  } catch {}
   if(!obj || typeof obj!=='object') throw Error('回复格式不完整，未写入手机，可重试');
   return obj;
 }
 const array=v=>Array.isArray(v)?v:[];
 export function parseMobile(s,request,scope,text) {
   const {app,room,post,cast=[]}=request;
-  const packet=decode(text),out=[];
+  const packet=decode(text,room),out=[];
   function author(row) {
-    const key=cut(row?.by||row?.author||row?.name,80);
+    if(room && (row?.role==='user'||[row?.by,row?.sender,row?.author].includes(owner(s,app).id)))return;
+    const key=cut(row?.by||row?.author||row?.name||(room&&(row?.sender||row?.role)),80);
     const match=app==='forum'?scope.actors.find((a,i)=>key==='u'+i||a.name===key):scope.actors.find(a=>a.id===key||a.name===key);
     if(match) return match;
-    if(room && scope.actors.length===1&&!key) return scope.actors[0];
+    if(room && scope.actors.length===1&&(!key||key==='assistant')) return scope.actors[0];
     const name=cut(row?.name,25);
     if(app==='forum' && (name===owner(s,app).name||key===owner(s,app).name||name==='匿名旅人'))return;
     if(!room&&publicApp(app)&&(!cast.length||app==='forum')&&name&&!s.accounts.concat(s.contacts).some(a=>a.name===name))
@@ -150,7 +155,10 @@ export function parseMobile(s,request,scope,text) {
   };
   if(room) {
     const batch=uid();
-    for(const row of array(packet.messages).slice(0,6)) make(row,{kind:'msg',room,batch});
+    const rows=array(packet.messages);
+    if(rows.length>40)throw Error('回复气泡过多，未写入本轮。发出的消息已保留');
+    for(const row of rows)make(typeof row==='string'?{text:row}:row,{kind:'msg',room,batch});
+    if(out.length && out.length!==rows.length) out.at(-1).skipped=rows.length-out.length;
     if(request.banter && new Set(out.map(e=>e.by)).size<2) throw Error('群里只有一人回应，未写入，可再试一次');
   } else if(post) {
     for(const row of array(packet.comments).slice(0,12))
@@ -176,32 +184,89 @@ export function parseMobile(s,request,scope,text) {
   if(!out.length) throw Error('没有可用的角色回复，未写入手机');
   return out;
 }
+// 任务号只存在本机 kv，不导出密钥、请求正文或接回凭据。提交回复与清除任务共用事务。
 const tasks=new Map();
+const jobsKey=id=>'phone.jobs.'+id;
+export const chatJobs=id=>db.kvGet(jobsKey(id),[]);
+export function findChatJob(s,jobs,{app,room}) {
+  if(!room)return;
+  const key=chatKey(s,{app,room}),last=thread(s,room,app).at(-1)?.id;
+  return jobs.find(j=>j.key===key && j.last===last && s.anchors.has(j.anchor) &&
+    (!j.head||s.path.some(n=>n.id===j.head)) && (j.anchor!==s.anchor||j.revision===s.revision));
+}
+export function forgetChatJob(storyId,id) {
+  const key=jobsKey(storyId);
+  return db.kvUpdate([key],values=>({values:{[key]:(values[key]||[]).filter(j=>j.id!==id)}}));
+}
+async function saveChatJob(s,request,conn,job,server,inChars,replacing){
+  const {app,room,regenerate,incoming,banter}=request;
+  const delivery={id:uid(),key:chatKey(s,request),job,server,anchor:s.anchor,head:s.story.headId,
+    revision:s.revision,last:thread(s,room,app).at(-1)?.id,request:{app,room,regenerate,incoming,banter},
+    connection:{viaRelay:true,format:conn.format==='vertex'?'openai':guessFormat(conn),
+      ...Object.fromEntries(['model','stream','priceMode','pricePerCall','priceIn','priceOut','priceCache','currency'].map(k=>[k,conn[k]]))},
+    inChars,createdAt:Date.now()};
+  const key=jobsKey(s.story.id);
+  await db.kvUpdate([key],values=>{
+    const list=values[key]||[];
+    // 上游明确拒绝可选参数后，兼容重试会得到新任务号，只替换这次请求自己的旧号。
+    if(findChatJob(s,list,request)?.id!==replacing)throw Error('请先接回上一条回复');
+    return {values:{[key]:[...list.filter(j=>j.id!==replacing),delivery]}};
+  });
+  return delivery;
+}
 export function generateMobile(s,request,signal) {
   const key=s.story.id;
-  const signature=JSON.stringify([s.anchor,s.book.rev,request.app,request.room,request.post?.id,request.banter,request.regenerate,request.incoming,request.cast,request.topic,request.plan]);
+  const signature=JSON.stringify([s.anchor,s.book.rev,request.app,request.room,request.post?.id,request.banter,request.regenerate,request.incoming,request.cast,request.topic,request.plan,request.resumeId]);
   const running=tasks.get(key);
   if(running)return running.signature===signature?running.job:Promise.reject(Error('本局已有手机任务，请稍候'));
-  const job=(async()=>{
-    const scope=mobilePrompt(s,request);
-    const conn=await phoneConnection(s.story);
-    if(!conn) throw Error('请先添加模型连接');
-    signal?.throwIfAborted();
+  const job=deliver(s,request,signal).finally(()=>tasks.delete(key));
+  tasks.set(key,{signature,job});return job;
+}
+async function deliver(s,request,signal){
+  const key=s.story.id;
+  let saved=request.room && findChatJob(s,await chatJobs(key),request);
+  if(request.resumeId){
+    if(!saved||saved.id!==request.resumeId)throw Error('没有匹配的后台任务，请检查会话和剧情分支');
+    request=saved.request;
+  }else if(saved)throw Error('已有后台回复待接回，未新建请求');
+  const scope=mobilePrompt(s,request);
+  const conn=saved?.connection||await phoneConnection(s.story);
+  if(!conn)throw Error('请先添加模型连接');
+  signal?.throwIfAborted();
+  const inChars=saved?.inChars??(scope.system.length+scope.task.length);
+  let writing=false;
+  try{
     const reply=await pageRequest(conn,{system:scope.system,cachePrefix:request.room?scope.system:'',messages:[{role:'user',content:scope.task}],
-      maxTokens:request.room||request.post?2000:Math.max(2400,scope.count*1100),signal});
-    const usage=normalizeUsage(reply.usage,{inChars:scope.system.length+scope.task.length,outChars:reply.text.length});
-    await recordUsage({kind:'手机 · '+APPS[request.app],storyId:key,model:conn.model,usage,cost:computeCost(usage,conn)});
+      maxTokens:request.room||request.post?2000:Math.max(2400,scope.count*1100),signal,
+      resumeJob:saved?.job,relayServer:saved?.server,
+      onJob:request.room?async(job,url)=>{saved=await saveChatJob(s,request,conn,job,url,inChars,saved?.id);}:undefined});
+    const usage=normalizeUsage(reply.usage,{inChars,outChars:reply.text.length});
+    await recordUsage({kind:'手机 · '+APPS[request.app],storyId:key,model:conn.model,usage,cost:computeCost(usage,conn),
+      requestId:saved?'phone/'+saved.id:null});
     signal?.throwIfAborted();
     if(reply.interrupted||reply.truncated||reply.flagged) throw Error('生成中断，未保存不完整的回复');
     const records=parseMobile(s,request,scope,reply.text);
     if(request.room)records.at(-1).chatUsage={input:usage.input,output:usage.output,cached:usage.cached,est:usage.est};
-    return updatePhone(s,b=>{
+    writing=true;
+    const commit=()=>updatePhone(s,(b,t)=>{
+      if(request.room)for(const e of records){e.anchor=t.anchor;e.chapter=t.chapter;}
       if(request.regenerate){
         const last=thread(s,request.room,request.app).at(-1);
         records[0].replacesBatch=last.batch;
       }
       b.events.push(...records);
-    },signal);
-  })().finally(()=>tasks.delete(key));
-  tasks.set(key,{signature,job});return job;
+    },signal,request.room?request:null,saved?.id);
+    try {return await commit();}
+    catch(error){
+      if(!request.room||signal?.aborted)throw error;
+      // 只在内存暂留已收到的回复。手动重试仍走原事务，再次核对分支、会话与任务号。
+      const pending=new Error(error?.message||'无法写入聊天记录');
+      pending.received={text:records.map(summary).join('\n'),commit};
+      throw pending;
+    }
+  }catch(e){
+    const reconnect=writing||['relay_network','network','timeout','relay_config','relay_auth'].includes(e.kind);
+    if(saved&&(!reconnect||signal?.aborted)&&signal?.reason!=='leave')await forgetChatJob(key,saved.id);
+    throw e;
+  }
 }

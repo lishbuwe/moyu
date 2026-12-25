@@ -6,7 +6,7 @@ import { APPS,imageMode,publicApp,availableGroups,observer,relationship,canSync,
   sendMessage,createPost,comments,respond,reactions,toggle,topics,visibility,syncPreview,syncPhone,unsyncPhone,setPicture,unreadMessages,markSeen } from '../phone.js';
 import { unanswered } from '../phone-memory.js';
 import {chatKey,noteState,reviewChat,interval} from '../chat-notes.js';
-import { generateMobile,phoneConnection } from '../phone-ai.js';
+import { generateMobile,phoneConnection,chatJobs,findChatJob,forgetChatJob } from '../phone-ai.js';
 import { pictureEditor, imageSettings } from './phone-images.js';
 
 const div=(cls,...children)=>el('div',{class:cls},...children);
@@ -43,8 +43,8 @@ if(typeof window!=='undefined')window.addEventListener('moyu:story-deleted',e=>{
   for(const key of drafts.keys()) if(JSON.parse(key)[0]===e.detail?.id) drafts.delete(key);
 });
 export async function render(root,{id,entry}) {
-  let state;
-  try {state=await openPhone(id);} catch(e){toast(e.message);go('');return;}
+  let state,deliveries;
+  try {[state,deliveries]=await Promise.all([openPhone(id),chatJobs(id)]);} catch(e){toast(e.message);go('');return;}
   let app='wx',room='',quote='',filter='',stars=false,tab='chats',limit=30;
   let topicId='',forumLimit=40;
   let loading=null,disposed=false,refreshing=false;
@@ -61,6 +61,16 @@ export async function render(root,{id,entry}) {
   }
   const contacts=()=>state.contacts.filter(c=>!c.hidden);
   const guard=()=>{if(loading)throw Error('正在生成，可以先切到别的页面');};
+  function accept(next){
+    // 等回复时可以继续打字。仅在同一条线前进时带走当前会话的草稿。
+    if(room && state.anchor!==next.anchor && next.anchors.has(state.anchor) &&
+       state.path.every((n,i)=>next.path[i]?.id===n.id) && chatKey(state,{app,room})===chatKey(next,{app,room})){
+      const from=JSON.stringify([id,state.anchor,roomKey(room)]);
+      const to=JSON.stringify([id,next.anchor,roomKey(room)]);
+      if(drafts.has(from)&&!drafts.has(to)){drafts.set(to,drafts.get(from));drafts.delete(from);}
+    }
+    state=next;
+  }
   async function save(promise,scroll=false) {
     state=await promise;
     draw(scroll);
@@ -68,7 +78,11 @@ export async function render(root,{id,entry}) {
   async function reload() {
     if(disposed||loading||refreshing)return;
     refreshing=true;
-    try {state=await openPhone(id);draw();} catch(e){toast(e.message);}finally{refreshing=false;}
+    const before=state;
+    try {
+      const [fresh,jobs]=await Promise.all([openPhone(id),chatJobs(id)]);
+      if(before===state&&!loading&&!disposed){accept(fresh);deliveries=jobs;draw();}
+    } catch(e){toast(e.message);}finally{refreshing=false;}
   }
   function beginReview(req,manual=false){
     if(!req.room||disposed)return;
@@ -115,17 +129,38 @@ export async function render(root,{id,entry}) {
       if(room===req.room&&app===req.app&&chatKey(state,req)===plan.key)beginReview(req,true);
     },'btn primary'));
   }
+  function unsavedReply(req,error){
+    const {text,commit}=error.received;
+    const panel=sheet({host:root,title:roomName(state,req.room)+' · 回复还没保存'});
+    const area=el('textarea',{rows:6,readonly:true,'aria-label':'尚未保存的回复'});
+    area.value=text;
+    const status=hint(error.message);
+    panel.body.append(status,hint('回复已收到，暂存在本页。请检查原会话和本机空间，再点「重试保存」。不会重新请求模型。关闭前可展开并复制原文。'),
+      el('details',{},el('summary',{},'查看收到的原文'),div('field',area)));
+    panel.foot.append(btn('重试保存',async()=>{
+      guard();
+      try{
+        accept(await commit());
+        panel.close();
+        deliveries=await chatJobs(id).catch(()=>deliveries);
+        draw(true);
+        toast('已保存回复');
+      }catch(e){status.textContent=e.message||'仍然无法保存，请先复制原文';}
+    },'btn primary'));
+  }
   async function generate(req) {
     guard();
     const ctrl=new AbortController();
     loading=ctrl;draw(true);
-    try {state=await generateMobile(state,req,ctrl.signal);beginReview(req);return true;}
+    try {accept(await generateMobile(state,req,ctrl.signal));beginReview(req);return true;}
     catch(e){
       if(!disposed){
-        toast(ctrl.signal.aborted?'已停止，发出的消息仍保留':e.message,4500);
-        state=await openPhone(id);
+        if(e.received&&!ctrl.signal.aborted)unsavedReply(req,e);
+        else toast(ctrl.signal.aborted?'已停止，发出的消息仍保留':e.message,4500);
+        accept(await openPhone(id));
       }
     } finally {
+      if(req.room)deliveries=await chatJobs(id).catch(()=>deliveries);
       loading=null;draw(true);notifyIdle();
     }
   }
@@ -214,6 +249,11 @@ export async function render(root,{id,entry}) {
         if(!target)return toast('请先添加联系人');
         tab='chats';await generate({app:'wx',room:target,incoming:true});
       })));
+    if(tab==='chats')for(const j of deliveries){
+      const r=j.request;
+      if(r.app==='wx'&&!observer(state,r.room)&&findChatJob(state,deliveries,r)===j)
+        body.append(btn(roomName(state,r.room)+' · 有回复待接回',()=>enter(r.room)));
+    }
     if(tab==='chats' && chats.length){
       body.append(...chats.map(({k,last,rel})=>line(roomName(state,k)+(rel.lane?(rel.mode==='custom'?' · 自定义':' · 陌生人'):''),last?summary(last):'开始新的对话',()=>enter(k),unread(k))));return;
     }
@@ -294,6 +334,20 @@ export async function render(root,{id,entry}) {
         },'ph-bubble'))));
     }
     const last=rows.at(-1);
+    const pending=findChatJob(state,deliveries,{app,room});
+    if(!loading&&pending){
+      body.append(div('ph-usage','可接回上次的服务器回复，不重新请求模型。'));
+      shell.append(div('composer',div('ph-tools',
+        btn('接回回复',()=>generate({app,room,resumeId:pending.id}),'btn primary'),
+        btn('放弃接回',async()=>{
+          guard();
+          if(!confirm('放弃接回这次回复？已发消息仍保留，模型可能已产生费用。'))return;
+          await forgetChatJob(id,pending.id);await reload();
+        }))));
+      return;
+    }
+    if(!loading && last?.by===me.id&&!last.deferred)body.append(div('ph-usage','消息已保存，尚未收到回复。可点「让对方回复」，无需重发。'));
+    if(last?.skipped)body.append(div('ph-usage','本轮有 '+last.skipped+' 条内容缺少有效发言人或正文，已跳过。'));
     const usage=last?.chatUsage;
     if(usage)body.append(div('ph-usage', (usage.est?'估算 · ':'')+'本轮输入 '+usage.input.toLocaleString()+
       (usage.cached?'（含缓存 '+usage.cached.toLocaleString()+'）':'')+' · 输出 '+usage.output.toLocaleString()+' token'));
@@ -335,8 +389,9 @@ export async function render(root,{id,entry}) {
       ta.readOnly=true;
       loading=new AbortController();
       try {
-        state=await sendMessage(state,app,room,text,quote,defer);
-        quote='';drafts.delete(key);
+        const updated=await sendMessage(state,app,room,text,quote,defer);
+        drafts.delete(key);accept(updated);
+        if(req.room===room&&req.app===app)quote='';
       } catch(e) {
         ta.readOnly=false;loading=null;notifyIdle();throw e;
       }
@@ -622,6 +677,49 @@ export async function render(root,{id,entry}) {
       await save(syncPhone(state,selection,value));s.close();toast('已记入本分支的手机事件');
     },'btn primary'));
   }
+  async function messageArchive(){
+    const saved=await openPhone(id);
+    if(disposed)return;
+    const panel=sheet({title:'查找旧消息'});
+    const search=el('input',{type:'search',placeholder:'搜联系人、群名或消息内容','aria-label':'搜索旧消息'});
+    const scope=el('select',{'aria-label':'消息范围'},
+      el('option',{value:'current'},'当前可见消息'),
+      el('option',{value:'older'},'其他分支、旧稿及隐藏消息'),
+      el('option',{value:'all'},'全部聊天记录'));
+    const visible=new Set(saved.events.map(e=>e.id));
+    const groups=new Set(availableGroups(saved).map(g=>g.id));
+    const lanes=new Map(saved.events.filter(e=>e.kind==='mode').map(e=>[e.room,e.lane]));
+    const records=saved.book.events.filter(e=>e.kind==='msg').reverse().map(e=>{
+      const peer=who(saved,e.room);
+      const reason=!visible.has(e.id)?'其他分支或旧稿':
+        owner(saved,e.app).id!==e.owner?'其他账号':
+        e.app==='wx'&&(e.lane||'')!==(lanes.get(e.room)||'')?'其他关系':
+        !groups.has(e.room)&&(!peer||peer.hidden)?'联系人已隐藏或不在本分支':'';
+      const title=[APPS[e.app],roomName(saved,e.room),e.chapter?'第 '+e.chapter+' 章':'开场前',reason].filter(Boolean).join(' · ');
+      return {e,reason,title,peer};
+    });
+    const list=div(''),total=hint(''),more=btn('更早的消息',()=>page());
+    let matches=[],offset=0;
+    function page(){
+      for(const {e,title} of matches.slice(offset,offset+30)){
+        list.append(div('field',hint(title),el('strong',{text:e.name+' · '+ago(e.at)}),div('ph-copy',e.text)));
+      }
+      offset+=30;
+      more.style.display=offset<matches.length?'':'none';
+    }
+    function refresh(){
+      const query=search.value.trim().toLowerCase();
+      matches=records.filter(({e,reason,title,peer})=>
+        (scope.value==='all'||!!reason===(scope.value==='older'))&&
+        (!query||[title,peer?.name,e.name,e.text].some(t=>t?.toLowerCase().includes(query))));
+      total.textContent=matches.length?'共 '+matches.length+' 条，最近的在前':'这个范围里没有匹配的消息';
+      offset=0;list.replaceChildren();page();
+    }
+    search.oninput=scope.onchange=refresh;
+    panel.body.append(hint('只查本机保存的本故事聊天。切换范围可查其他分支、重写前的回复、隐藏联系人及其他身份。查看不会改变已读状态、同步正文或调用模型。'),
+      div('field',scope),div('field',search),total,list,more);
+    refresh();
+  }
   async function settings(){
     guard();
     const list=await getConnections(),current=await db.kvGet('phone.conn.'+id,'');
@@ -634,7 +732,8 @@ export async function render(root,{id,entry}) {
     const memory=check('聊天长期记忆 · 每 20 轮自动整理',state.book.chatMemory!==false);
     const scene=check('微信和朋友圈参考世界设定与最近两章',state.book.useScene!==false);
     const count=el('input',{type:'number',min:1,max:8,value:String(state.book.counts[app]||3)});
-    s.body.append(div('field',el('label',{},'对话与动态模型'),select),
+    s.body.append(btn('查找旧消息',messageArchive,'btn block'),
+      div('field',el('label',{},'对话与动态模型'),select),
       hint('私聊按会话读取消息和相关角色卡。公开社区和陌生人模式只用公开资料，可在「角色 → 编辑」里补充说话习惯。'),
       memory.box,hint('每个会话单独计数，满 20 轮额外调用一次上方模型。点聊天底部的「聊天记忆」看原话与用量。关闭后停止整理和引用，保留旧记录。'),
       lean.box,hint('私聊和群聊优先保留角色口吻、当前关系、近期消息和相关旧约定。剧情摘句在本机整理，不额外调用模型。关闭可恢复原来的输入长度。'),
@@ -667,7 +766,7 @@ export async function render(root,{id,entry}) {
   openEntry(entry);
   const dispose=()=>{
     document.removeEventListener('visibilitychange',rememberVisible);
-    disposed=true;loading?.abort();for(const ctrl of reviews.values())ctrl.abort();
+    disposed=true;loading?.abort('leave');for(const ctrl of reviews.values())ctrl.abort();
   };
   dispose.busy=()=>!!loading||reviews.size>0;
   dispose.onIdle=fn=>{idle.add(fn);return ()=>idle.delete(fn);};

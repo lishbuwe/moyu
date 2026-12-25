@@ -21,15 +21,31 @@ function advance(hash,node){
 // 校订沿用原有分支锚点，不复制正文。真实文本指纹另算，阻止旧页面提交过时的回复。
 function timeline(path) {
   const anchors=new Set(['origin']);
+  anchors.inherited=new Set();
+  anchors.unsynced=new Set();
   let hash=seed,revision=seed,anchor='origin';
   const rows=chapterRows(path);
-  for(const {node} of rows){
+  // 续写中的原章仍然拥有自己的手机记录。未写完的正文继续排除在模型近况之外。
+  const done=new Set(rows.map(r=>r.node));
+  let no=0,chapter=0;
+  for(const node of path){
+    if(node.role!=='assistant'||node.kind==='ooc'||!node.text?.trim())continue;
+    no++;
+    const carry=node.phoneContinuation;
+    const pending=!done.has(node);
+    if(pending&&!(carry?.before===hash&&Number.isInteger(carry.anchor)))continue;
+    chapter=no;
     const hashBefore=hash,actual=advance(hash,node),edit=node.phoneEdit;
-    hash=edit?.actual===actual && Number.isInteger(edit.anchor)?edit.anchor:actual;
+    hash=pending?carry.anchor:edit?.actual===actual && Number.isInteger(edit.anchor)?edit.anchor:actual;
     revision=revision===hashBefore?actual:advance(revision,node);
     anchor=node.id+':'+hash;anchors.add(anchor);
+    const inherited=node.phoneHistory;
+    if(inherited?.before===hashBefore && Array.isArray(inherited.ids) && Array.isArray(inherited.unsynced)){
+      for(const id of inherited.ids)anchors.inherited.add(id);
+      for(const id of inherited.unsynced)anchors.unsynced.add(id);
+    }
   }
-  return {anchors,anchor,rows,chapter:rows.at(-1)?.no||0,revision,hash};
+  return {anchors,anchor,rows,chapter,revision,hash};
 }
 export function editChapterText(path,node,text,keep=true){
   const i=path.findIndex(n=>n.id===node.id);
@@ -38,13 +54,44 @@ export function editChapterText(path,node,text,keep=true){
   node.text=text;
   if(old?.rows.at(-1)?.node===node)node.phoneEdit={anchor:old.hash,actual:advance(before.hash,node)};
   else delete node.phoneEdit;
+  delete node.phoneContinuation;
+  if(!keep)delete node.phoneHistory;
+}
+// 带选项或已有后续章节的「续写」会生成兄弟版本。只继承点按时本章已有的记录编号，
+// 不共享旧版以后新增的消息。真正的重写和回退不使用此快照。
+export async function inheritPhoneHistory(path,node){
+  const source=path.at(-1), current=timeline(path);
+  if(current.rows.at(-1)?.node!==source)return;
+  const book=await db.kvGet('phone.v1.'+node.storyId,null);
+  if(!book)return;
+  const before=timeline(path.slice(0,-1)).hash;
+  const previous=source.phoneHistory?.before===before?source.phoneHistory:null;
+  const ids=new Set(previous?.ids||[]),unsynced=new Set(previous?.unsynced||[]);
+  for(const rows of [book.groups,book.events,book.chatNotes||[],book.links]){
+    for(const e of rows)if(e.anchor===current.anchor)ids.add(e.id);
+  }
+  for(const l of book.links)if(l.removedAt?.includes(current.anchor))unsynced.add(l.id);
+  if(ids.size||unsynced.size)node.phoneHistory={before,ids:[...ids],unsynced:[...unsynced]};
+}
+// 同一节点续写期间正文会多次变动。记住原锚点，等整章重新写完再核对新文本。
+export function beginPhoneContinuation(path,node){
+  const current=timeline(path);
+  if(node.phoneContinuation||current.rows.at(-1)?.node!==node)return;
+  node.phoneContinuation={anchor:current.hash,before:timeline(path.slice(0,-1)).hash};
+}
+export function finishPhoneContinuation(node){
+  const carry=node.phoneContinuation;
+  if(!carry||node.status!=='done'||node.error||node.flagged)return;
+  node.phoneEdit={anchor:carry.anchor,actual:advance(carry.before,node),continued:true};
+  delete node.phoneContinuation;
 }
 // 撤销与替换只发生在操作所在的分支。兼容旧版直接标注 removed 和 replacedBy 的存档。
+export const inPhoneBranch=(anchors,row)=>anchors.has(row.anchor)||anchors.inherited?.has(row.id);
 function liveLinks(links,anchors) {
-  return links.filter(l=>anchors.has(l.anchor)&&!l.removed&&!l.removedAt?.some(a=>anchors.has(a)));
+  return links.filter(l=>inPhoneBranch(anchors,l)&&!anchors.unsynced?.has(l.id)&&!l.removed&&!l.removedAt?.some(a=>anchors.has(a)));
 }
 export function visibleEvents(events,anchors) {
-  const rows=events.filter(e=>anchors.has(e.anchor));
+  const rows=events.filter(e=>inPhoneBranch(anchors,e));
   const ids=new Set(rows.map(e=>e.id));
   const replaced=new Set(rows.map(e=>e.replacesBatch).filter(Boolean));
   const pictures=new Map();
@@ -78,13 +125,35 @@ export async function openPhone(storyId) {
   if (!src) throw Error('故事或当前分支不可用');
   return view(src,await db.kvGet('phone.v1.'+storyId,empty(storyId)));
 }
-export async function updatePhone(state,edit,signal) {
+// 聊天允许在同一条线上向前推进。只在当前会话、身份和已读到的正文均未被替换时追加。
+function checkChat(state,live,{app,room,regenerate}){
+  const stale=()=>{throw Error('剧情或手机已更新，请重新打开原会话');};
+  if(state.path.some((n,i)=>live.path[i]?.id!==n.id))stale();
+  const chapters=new Map(live.path.map(n=>[n.id,n]));
+  if(state.rows.some(({node})=>{
+    const next=chapters.get(node.id);
+    return next.text!==node.text && !((next.phoneContinuation||next.phoneEdit?.continued)&&next.text?.startsWith(node.text));
+  }) || !live.anchors.has(state.anchor))throw Error('正文已改写，请刷新手机');
+  if(owner(state,app).id!==owner(live,app).id ||
+    (app==='wx'&&relationship(state,room).lane!==relationship(live,room).lane) ||
+    observer(state,room)!==observer(live,room))stale();
+  const members=s=>people(s,room).map(c=>[c.id,c.name]);
+  if(JSON.stringify(members(state))!==JSON.stringify(members(live)))stale();
+  const before=thread(state,room,app),now=thread(live,room,app);
+  if(before.length!==now.length||before.some((e,i)=>e.id!==now[i].id||e.text!==now[i].text||e.by!==now[i].by))stale();
+  if(regenerate){
+    const batch=now.at(-1)?.batch;
+    if(!batch||live.links.some(l=>now.some(e=>e.batch===batch&&l.ids.includes(e.id))))stale();
+  }
+}
+export async function updatePhone(state,edit,signal,chat=null,deliveryId) {
   const id=state.story.id;
+  let advanced=false;
   const data=await db.phoneUpdate(id,(story,nodes,stored)=>{
     signal?.throwIfAborted();
     const book=stored||empty(id);
-    if(book.rev!==state.book.rev || story.headId!==state.story.headId || story.writeRevision!==state.story.writeRevision)
-      throw Error('剧情或手机已更新，请刷新后再试');
+    advanced=book.rev!==state.book.rev || story.headId!==state.story.headId || story.writeRevision!==state.story.writeRevision;
+    if(advanced&&!chat)throw Error('剧情或手机已更新，请刷新后再试');
     const byId=new Map(nodes.map(n=>[n.id,n])),path=[];
     for(let key=story.headId;key;){
       const n=byId.get(key);
@@ -92,16 +161,20 @@ export async function updatePhone(state,edit,signal) {
       path.push(n);byId.delete(key);key=n.parentId;
     }
     const current=timeline(path.reverse());
-    if(current.anchor!==state.anchor||current.revision!==state.revision) throw Error('正文已改写，请刷新手机');
-    edit(book);
+    if(current.anchor!==state.anchor||current.revision!==state.revision){
+      if(!chat)throw Error('正文已改写，请刷新手机');
+      advanced=true;
+    }
+    if(advanced)checkChat(state,view({story,path},book),chat);
+    edit(book,current);
     book.rev++;return book;
-  });
-  return view(state,data);
+  },deliveryId);
+  return advanced?openPhone(id):view(state,data);
 }
 export const who=(s,id)=>s.accounts.find(p=>p.id===id)||s.contacts.find(p=>p.id===id);
 export const label=p=>p?.alias||p?.name||'未知联系人';
 export const owner=(s,app)=>app==='forum'&&s.active.id==='me'?{id:'me',name:'匿名旅人'}:publicApp(app)?s.active:s.accounts[0];
-export const availableGroups=s=>s.book.groups.filter(g=>!g.anchor||s.anchors.has(g.anchor));
+export const availableGroups=s=>s.book.groups.filter(g=>!g.anchor||inPhoneBranch(s.anchors,g));
 export const observer=(s,room)=>!!s.book.groups.find(g=>g.id===room)?.readerOnly;
 export const relationship=(s,room)=>s.events.findLast(e=>e.kind==='mode'&&e.room===room)||{mode:'story',lane:''};
 export const canSync=(s,e)=>['msg','post','comment'].includes(e.kind)&&!e.readerOnly&&!e.lane&&!observer(s,e.room);
@@ -168,7 +241,8 @@ export function sendMessage(s,app,room,text,quote,deferred=false) {
   if(observer(s,room))throw Error('旁观群不能发送消息');
   people(s,room);
   const prev=thread(s,room,app).find(e=>e.id===quote);
-  return updatePhone(s,b=>b.events.push(event(s,app,owner(s,app),{kind:'msg',room,text,quote:prev?.id,...(deferred?{deferred:true}:{})})));
+  return updatePhone(s,(b,t)=>b.events.push({...event(s,app,owner(s,app),{kind:'msg',room,text,quote:prev?.id,...(deferred?{deferred:true}:{})}),
+    anchor:t.anchor,chapter:t.chapter}),undefined,{app,room});
 }
 export function setPicture(s,post,index,picture) {
   if(imageMode(s)==='off') throw Error('本局已关闭图片');

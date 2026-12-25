@@ -49,7 +49,7 @@ export async function memoryRequest(key, conn, options, metadata = {}) {
 // 页面仍在时接回服务器上的同一份回复。直连沿用原有请求和重试。
 export async function pageRequest(conn, options) {
   if (!conn.viaRelay) return streamWithRetry(conn, options);
-  let job, server;
+  let job=options.resumeJob, server=options.relayServer;
   let reconnects = 0;
   for (;;) {
     const controller = new AbortController();
@@ -63,7 +63,7 @@ export async function pageRequest(conn, options) {
     try {
       const source = job && conn.format === 'vertex' ? {...conn, format:'openai'} : conn;
       return await streamWithRetry(source, {...options, signal:controller.signal, resumeJob:job, relayServer:server,
-        onJob:(id, url) => { job = id; server = url; }
+        onJob:(id, url) => { job = id; server = url; return options.onJob?.(id,url); }
       });
     } catch (error) {
       if (!job || options.signal?.aborted) throw error;

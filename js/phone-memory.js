@@ -99,9 +99,12 @@ export function chatScene(s,actors) {
 // 未收到回复的连续消息按原顺序完整保留，即使超出普通短聊的软预算。
 export function unanswered(rows,me) {
   let i=rows.length;
-  if(i && rows[i-1].by===me){
-    i--;
-    while(i && rows[i-1].by===me && rows[i-1].deferred)i--;
+  // 直发后失败、停止或断线也算尚未回复，保留整组消息。防止连续失败无限累积。
+  let size=0;
+  while(i && rows[i-1].by===me && rows.length-i<20){
+    const n=rows[i-1].text.length;
+    if(size+n>8000)break;
+    size+=n;i--;
   }
   return rows.slice(i);
 }

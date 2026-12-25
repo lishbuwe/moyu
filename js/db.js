@@ -146,7 +146,7 @@ async function compactStory(id) {
   },['kv']);
 }
 
-async function put(store,value,key,node,previous) {
+async function put(store,value,key,node,previous,turn) {
     const linked=node?structuredClone(node):null;
     let r;
     try {
@@ -176,7 +176,11 @@ async function put(store,value,key,node,previous) {
           read.onsuccess = ()=>{
             const remote = read.result;
             if(linked){
-              if(!remote||!stored.result||stored.result.storyId!==snapshot.id||remote.headId!==snapshot.headId||
+              const oldHead=turn?turn.head:snapshot.headId;
+              const newNode=turn&&!previous;
+              if(!remote||remote.headId!==oldHead||linked.storyId!==snapshot.id||
+                  (turn&&linked.id!==snapshot.headId)||
+                  (newNode?!!stored.result:stored.result?.storyId!==snapshot.id)||
                   (previous&&!same(unpack(stored.result,pool.result),previous))){
                 conflict=remote || {};tx.abort();return;
               }
@@ -197,6 +201,7 @@ async function put(store,value,key,node,previous) {
           };
         },linked?['nodes','kv']:[]).catch(e=>{
           if (!conflict) throw e;
+          if(turn)throw Error('正文已在别处更新，请重新打开故事');
           if(linked)throw Error('角色卡或档案已在别处更新，请重新打开角色卡');
           // Save the remote baseline with only the conflicting local edits rebased on it.
           for (const k of new Set([...Object.keys(baseline || {}),...Object.keys(conflict)])) {
@@ -314,6 +319,10 @@ export const db = {
   putStoryWithNode(story,node,previous) {
     return put('stories',story,undefined,node,previous);
   },
+  // 同时提交本轮节点和故事断点。旧页面不能把另一页刚写完的章节替换掉。
+  putTurn(story,node,head,previous) {
+    return put('stories',story,undefined,node,previous,{head});
+  },
   async putMany(store, values) {
     try {
       if(store==='nodes'&&values.some(large))return await writeNodes(values);
@@ -333,18 +342,24 @@ export const db = {
     catch (e) { reportWriteError(e); throw e; }
   },
   // 剧情、分支和手机在同一事务中复核。生成期间不持有写锁。
-  async phoneUpdate(storyId, edit) {
+  async phoneUpdate(storyId, edit, deliveryId) {
     const database=await open();
     return new Promise((resolve,reject)=>{
       const tx=database.transaction(['stories','nodes','kv'],'readwrite');
       const key='phone.v1.'+storyId;
       const st=tx.objectStore('stories').get(storyId);
       const ns=tx.objectStore('nodes').index('storyId').getAll(storyId);
-      const kv=tx.objectStore('kv'), read=kv.get(key);
+      const kv=tx.objectStore('kv'),jobsKey='phone.jobs.'+storyId;
+      const jobs=deliveryId&&kv.get(jobsKey), read=kv.get(key);
       let result,failure;
       read.onsuccess=()=>{
         try {
           if(!st.result) throw Error('故事已删除');
+          if(deliveryId){
+            const list=jobs.result||[];
+            if(!list.some(j=>j.id===deliveryId))throw Error('这条回复已经处理，请重新打开手机');
+            kv.put(list.filter(j=>j.id!==deliveryId),jobsKey);
+          }
           result=edit(st.result,ns.result,read.result);
           kv.put(result,key);
           kv.put(result.links,'phone.links.'+storyId);
@@ -375,6 +390,7 @@ export const db = {
     await db.del('kv','phone.v1.'+storyId);
     await db.del('kv','phone.conn.'+storyId);
     await db.del('kv','phone.links.'+storyId);
+    await db.del('kv','phone.jobs.'+storyId);
     await db.del('kv','evidence.v1.'+storyId);
     await db.del('kv', 'extraEvidence.' + storyId);
     await db.del('stories', storyId);
@@ -498,6 +514,8 @@ function validateStoryTrees(stories,nodes) {
   }
   const checked=new Set();
   for(const n of nodes){
+    if(n.phoneHistory!=null&&(!Number.isInteger(n.phoneHistory.before)||!idList(n.phoneHistory.ids)||!idList(n.phoneHistory.unsynced)))
+      throw Error('章节中的手机记录不完整，未导入');
     if(n.checkpoint?.records!=null&&!Array.isArray(n.checkpoint.records))throw Error('备份未包含完整记忆记录，未导入');
     if(n.milestones!=null&&(!Array.isArray(n.milestones)||n.milestones.some(m=>!m?.id||!m.source||(m.tags!=null&&(!Array.isArray(m.tags)||m.tags.some(t=>typeof t!=='string')))||(m.nickname!=null&&typeof m.nickname!=='string')||typeof m.event!=='string'||!Array.isArray(m.people)||!m.people.every(x=>typeof x==='string')||(m.quote!=null&&typeof m.quote!=='string')||typeof m.kind!=='string')))throw Error('里程碑格式不正确，未导入');
     if(!n.id||!ids.has(n.storyId))throw Error('章节编号或所属故事缺失，未导入');
@@ -512,6 +530,22 @@ function validateStoryTrees(stories,nodes) {
     }
     for(const key of seen)checked.add(key);
   }
+}
+const idList=items=>Array.isArray(items)&&items.every(id=>typeof id==='string'&&id.length>0);
+function identified(list){
+  if(!Array.isArray(list))return false;
+  const ids=list.map(row=>row?.id);
+  return idList(ids)&&new Set(ids).size===ids.length;
+}
+function validPhone(p){
+  if(!p||p.v!==1||!Number.isSafeInteger(p.rev)||p.rev<0||
+      ![p.read,p.counts].every(v=>v&&typeof v==='object'&&!Array.isArray(v))||
+      !['contacts','groups','accounts','events','links'].every(k=>identified(p[k]))||
+      !validNotes(p.chatNotes)||(p.chatNotes!==undefined&&!identified(p.chatNotes)))return false;
+  // 消息可能属于已回退的分支或已删除的联系人，不能只按当前可见名单验证。
+  return p.groups.every(g=>idList(g.members))&&
+    p.links.every(l=>idList(l.ids)&&typeof l.text==='string'&&(l.removedAt===undefined||idList(l.removedAt)))&&
+    p.events.every(e=>e.kind!=='msg'||[e.room,e.app,e.owner,e.by,e.name,e.anchor,e.text].every(s=>typeof s==='string'&&s.length>0));
 }
 function validNotes(notes){
   if(notes===undefined)return true;
@@ -528,9 +562,10 @@ export async function importData(data) {
   if (![1,2].includes(data.schema || 1)) throw new Error('这个备份来自更新版本的墨游，请先更新');
   const stories = Array.isArray(data.stories) ? data.stories.filter(Boolean) : [];
   const phones=Array.isArray(data.phones)?data.phones:[];
+  if((data.phones!==undefined&&!Array.isArray(data.phones))||new Set(phones.map(p=>p?.storyId)).size!==phones.length)
+    throw Error('手机备份不完整或同一故事有多份记录，未导入');
   for (const phone of phones) {
-    if(!phone || !validNotes(phone.chatNotes) || !Number.isSafeInteger(phone.rev) || !phone.read || !phone.counts || !stories.some(s=>s.id===phone.storyId) || phone.v!==1 ||
-      !['contacts','groups','accounts','events','links'].every(k=>Array.isArray(phone[k])&&phone[k].every(r=>r&&typeof r.id==='string')))
+    if(!validPhone(phone)||!stories.some(s=>s.id===phone.storyId))
       throw Error('手机备份不完整，未导入');
   }
   const nodes = Array.isArray(data.nodes) ? data.nodes.filter(Boolean) : [];
@@ -550,6 +585,7 @@ export async function importData(data) {
         try{
           for (const s of stories) {
             tx.objectStore('stories').put(s);
+            kv.delete('phone.jobs.'+s.id);
             kv.delete(poolKey(s.id));
             const phone=phones.find(p=>p.storyId===s.id);
             if (phone) {

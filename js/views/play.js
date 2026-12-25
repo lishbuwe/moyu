@@ -1,7 +1,7 @@
 import {carryMarks,indexOrigins} from '../memory-links.js';
-import { plotState, liveDirections, correction, setPlot } from '../plot.js';
+import { plotState, liveDirections, correction, correctionTurns, rewriteInstructions, repeatedBody, setPlot } from '../plot.js';
 import { openPlot } from './plot.js';
-import { phoneArchive, editChapterText } from '../phone.js';
+import { phoneArchive, editChapterText, beginPhoneContinuation, finishPhoneContinuation, inheritPhoneHistory } from '../phone.js';
 // 墨游 · 游玩页
 
 import { appendGuestQuotes } from '../guests.js';
@@ -244,7 +244,8 @@ export async function render(root, { id }) {
     if (n.kind === 'start') {
       return el('div', { class: 'turn', 'data-id': n.id },
         el('div', { class: 'start-mark', text: '— 开 场 —' }),
-        n.text?.trim() ? el('div', { class: 'you' }, el('span', { class: 'tag', text: '开场' }), n.text.trim(), moreBtn(() => userMenu(n))) : null);
+        n.text?.trim() ? el('div', { class: 'you' }, el('span', { class: 'tag', text: '开场' }), n.text.trim(), moreBtn(() => userMenu(n))) : null,
+        isLast && !st.streaming ? el('button',{class:'btn small primary',onclick:()=>generate(n)},'生成回复') : null);
     }
     const tag = n.kind === 'ooc' ? '出戏' : n.kind === 'continue' ? '继续' : '你';
     return el('div', { class: 'turn', 'data-id': n.id },
@@ -330,6 +331,12 @@ export async function render(root, { id }) {
           live ? null : versionCtl(n),
           live || !n.text?.trim() ? null : moreBtn(() => replyMenu(n, { isLast }))
         ));
+      }
+      if (isLast && !live && !picking && n.status==='done' && !n.edited && (n.oocRepeated || n.correctionNote)) {
+        const legacy = !n.oocRepeated && correctionTurns(n).length;
+        if (n.oocRepeated || legacy) g.append(el('div', {class:'ooc-actions'},
+          el('span', {class:'hint', text:n.oocRepeated?'正文与上一版高度相似。':'已保留旧版出戏要求。'}),
+          el('button', {class:'btn small', onclick:()=>regenerate(n)}, '按原纠错再写一次')));
       }
       if (picking) {
         g.append(el('div', { class: 'pick-bar' },
@@ -521,7 +528,10 @@ export async function render(root, { id }) {
     if (st.sending || jobs || st.streaming) return;
     st.sending = true;
     try { await saveAndGenerate(kind, text, options); }
-    finally { st.sending = false; }
+    finally {
+      st.sending = false;
+      if(!jobs)idleCbs.forEach(f=>{try{f();}catch{}});
+    }
   }
 
   function composerTurn(kind, text, director = nextDirection(), inputFormat = 'quoted') {
@@ -536,12 +546,18 @@ export async function render(root, { id }) {
       id: uid(), storyId: story.id, parentId: parentId !== undefined ? parentId : (head ? head.id : null), ...composerTurn(kind, text, director, inputFormat), createdAt: Date.now(),
     };
     touch(u);
+    const oldHead=story.headId,oldNext=story.nextDirections;
     nodes.set(u.id, u);
-    try { await db.put('nodes', u); } catch { nodes.delete(u.id); return; }
     if (parentId === undefined && kind !== 'ooc' && nextDirection()) setNext(nextAnchor(),'');
     story.headId = u.id;
+    try { await db.putTurn(story,u,oldHead); }
+    catch(e){
+      nodes.delete(u.id);
+      if(story.headId===u.id){story.headId=oldHead;story.nextDirections=oldNext;}
+      toast('这次输入未保存，尚未请求模型。'+(e?.message||'请检查存储空间后再试'),5000);
+      return;
+    }
     st.undoHead = null;
-    await saveStory();
     if (parentId === undefined && kind !== 'continue') {
       playDrafts.delete(id);
       ta.value = '';
@@ -577,21 +593,34 @@ export async function render(root, { id }) {
     finally {
       jobs--;
       if (reconnectRequested && !destroyed) { reconnectRequested = false; void resumePending(); }
-      if (!jobs) idleCbs.forEach((f) => { try { f(); } catch {} });
+      if (!jobs&&!st.sending) idleCbs.forEach((f) => { try { f(); } catch {} });
     }
   }
-  async function generateInner(userNode, { previous=null, reuse = null, continueNode = null, extraDirector = '', correctionNote = '', carry = [], rewriteNote = null, resumeJob = null } = {}) {
+  async function generateInner(userNode, { previous=null, reuse = null, continueNode = null, extraDirector = '', oocFix = [], carry = [], rewriteNote = null, resumeJob = null } = {}) {
     if (st.streaming) return;
     st.conn = await resolveConnection(story);
     const saved = resumeJob && reuse?.relayContext;
     const original = saved ? (await getConnections()).find((c) => c.id === saved.connectionId) : st.conn;
     const conn = saved ? { ...original, ...saved.connection } : st.conn;
     let a;
-    if (continueNode) a = continueNode;
-    else if (reuse) { a = reuse; if (!resumeJob) a.text = ''; }
+    if (continueNode) a = {...continueNode};
+    else if (reuse) { a = {...reuse}; if (!resumeJob) a.text = ''; }
     else a = { id: uid(), storyId: story.id, parentId: userNode.id, role: 'assistant', kind: userNode.kind === 'ooc' ? 'ooc' : 'play', text: '', createdAt: Date.now() };
+    const originalNode=nodes.get(a.id),oldHead=story.headId,oldPlot=story.plotEvents;
+    if(continueNode&&!resumeJob&&rewriteNote==null)beginPhoneContinuation([...pathTo(a.parentId),a],a);
     if(previous)carryMarks(previous,a,!!continueNode);
-    if (correctionNote) a.correctionNote = correctionNote;
+    if(previous && continueNode && rewriteNote==null && !isOoc(a)){
+      try { await inheritPhoneHistory(pathTo(previous.id),a); }
+      catch { toast('读取手机记录失败，尚未续写，请重试');return; }
+    }
+    if (oocFix.length) {
+      a.oocFix=oocFix;
+      a.oocSource=previous.id;
+      a.oocAttempt=previous.oocFix || previous.correctionNote ? (previous.oocAttempt||0)+1 : 0;
+    }
+    delete a.oocRepeated;
+    const source=nodes.get(a.oocSource);
+    const fix=rewriteInstructions(a,source);
     if (carry.length) setPlot(story, carry, a.id);
     const base = stripReasoning(saved ? saved.base || '' : continueNode ? (a.text || '') : '',{streaming:true});
     const previousText = stripReasoning(a.text,{streaming:true});
@@ -605,9 +634,15 @@ export async function render(root, { id }) {
     touch(a);
     nodes.set(a.id, a);
     story.headId = a.id;
+    try { await db.putTurn(story,a,oldHead,originalNode); }
+    catch(e){
+      if(originalNode)nodes.set(a.id,originalNode);else nodes.delete(a.id);
+      if(story.headId===a.id){story.headId=oldHead;story.plotEvents=oldPlot;}
+      toast('无法保存生成进度，本次没有请求模型。'+(e?.message||'请检查存储空间后再试'),5000);
+      if(!destroyed)renderFeed({keepScroll:true});
+      return;
+    }
     st.pick = null;
-    try { await db.put('nodes', a); } catch {}
-    await saveStory();
 
     const budgetChars = inputBudgetChars(conn);
     const continuationMessages = continueNode && base.trim()
@@ -615,7 +650,7 @@ export async function render(root, { id }) {
       : [];
     const inputPath=pathTo(a.parentId);
     const phone=resumeJob||isOoc(a)?'':await phoneArchive(story.id,inputPath);
-    const ctx = buildContext(story, inputPath, { phone, plotNode:a, correctionNote:a.correctionNote || '', showThought: getPrefs().showThought, budgetChars, modules: st.modules, extra: extraDirector || '', globalMemo: st.globalMemo, continuationMessages });
+    const ctx = buildContext(story, inputPath, { phone, plotNode:a, correctionNote:fix.note, correctionQuery:fix.query, showThought: getPrefs().showThought, budgetChars, modules: st.modules, extra: extraDirector || '', globalMemo: st.globalMemo, continuationMessages });
     ctx.info.historyChars = ctx.messages.reduce((sum, m) => sum + m.content.length, 0);
     ctx.info.totalChars = ctx.system.length + ctx.info.historyChars;
     const freshRecall = (ctx.info.continuity?.automatic || []).filter((hit) => hit.fresh)
@@ -632,7 +667,7 @@ export async function render(root, { id }) {
     let usageRaw = null;
     let pendingRelay = false;
     let autoResume = false;
-    const persist = () => db.put('nodes', a).catch(() => {});
+    const persist = () => db.put('nodes', a).then(()=>true,()=>false);
     const onHide = () => { if (document.visibilityState === 'hidden') persist(); };
     document.addEventListener('visibilitychange', onHide);
     try {
@@ -647,7 +682,7 @@ export async function render(root, { id }) {
       if (!resumeJob && !continueNode && !reuse && !isOoc(a)) {
         const path = pathTo(a.parentId);
         const scene = path.findLast(n => n.role === 'assistant' && !isOoc(n) && n.text);
-        const query = [userNode.text, userNode.director, extraDirector, rewriteNote,
+        const query = [fix.query, userNode.text, userNode.director, extraDirector, rewriteNote,
           scene && parseReply(scene.text).body.slice(-200)].filter(Boolean).join(' ');
         await appendGuestQuotes(story,ctx,query,budgetChars,ctrl.signal).catch(()=>{});
         await enrich({ story, ctx, path, query, writer: conn, budget: budgetChars, signal: ctrl.signal })
@@ -693,6 +728,9 @@ export async function render(root, { id }) {
       a.finish = r.interrupted ? 'interrupted' : r.finish || null;
       usageRaw = r.usage || null;
       a.flagged = !!r.flagged;
+      if (!continuation && a.status==='done' && source?.text && fix.note && repeatedBody(source.text,a.text,fix.local)) {
+        a.oocRepeated=true;
+      }
     } catch (e) {
       const err = e instanceof ApiError ? e.toJSON() : { kind: 'unknown', message: String(e?.message || e) };
       const received = base + (e?.partial || '');
@@ -735,18 +773,42 @@ export async function render(root, { id }) {
       if (!pendingRelay) { delete a.relayJob; delete a.relayContext; relayRetry = 0; clearTimeout(relayTimer); }
       else if ((a.text || '').length > previousText.length) relayRetry = 0;
       if (autoResume) scheduleResume();
+      if(continuation)finishPhoneContinuation(a);
       touch(a);
-      await persist();
+      const stored=await persist();
       if (a.kind !== 'ooc' && a.text?.trim()) {
         const p = parseReply(a.text);
         if (p.title) story.lastTitle = p.title;
       }
       story.chapters = chapterCount(headPath());
       story.updatedAt = Date.now();
-      await saveStory();
-      if (!destroyed) renderFeed({ keepScroll: true });
-      if (a.kind !== 'ooc' && a.text?.trim() && a.status === 'done') autoArchive(false);
+      if(stored)await saveStory();
+      if (!destroyed) {
+        renderFeed({ keepScroll: true });
+        if(!stored)unsavedTurn(a);
+      }
+      if (stored && a.kind !== 'ooc' && a.text?.trim() && a.status === 'done') autoArchive(false);
     }
+  }
+
+  function unsavedTurn(node){
+    const panel=sheet({host:root,title:'本轮回复未完整保存'});
+    const area=el('textarea',{rows:8,readonly:true,'aria-label':'本轮回复原文'});
+    area.value=node.text||'';
+    const status=el('div',{class:'hint',text:'请先复制原文，检查本机空间后重试保存。关闭页面可能丢失这段内容。重试保存不会请求模型。'});
+    const retry=el('button',{class:'btn primary',onclick:async()=>{
+      retry.disabled=true;
+      try{
+        const last=await db.get('nodes',node.id);
+        if(story.headId!==node.id||last?.status!=='streaming'||last.storyId!==id||
+          !(node.text||'').startsWith(last.text||''))throw Error('本章已有变化，请先复制原文，避免覆盖新内容。');
+        await db.putTurn(story,node,node.id,last);
+        panel.close();toast('已保存本轮回复');
+      }catch(e){status.textContent=e?.message||'未能保存，请先复制原文';}
+      finally{retry.disabled=false;}
+    }},'重试保存');
+    panel.body.append(status,el('div',{class:'field'},area));
+    panel.foot.append(retry);
   }
 
   /** 到了该整理的章数就在后台整理；force：手动触发，有一章没整理就整理 */
@@ -802,13 +864,17 @@ export async function render(root, { id }) {
         kind:chapter.parentId ? 'continue' : 'start', text:'', createdAt:Date.now() };
       st.sending = true;
       try { await db.put('nodes',user); nodes.set(user.id,user); }
-      catch { return; }
-      finally { st.sending = false; }
+      catch {
+        st.sending=false;
+        idleCbs.forEach(f=>{try{f();}catch{}});
+        return;
+      }
+      st.sending=false;
     }
     switchInput(false);
     const tail = new Set([chapter,...fix.talk].map(x=>x.id));
     const carry = plotState(story,path).filter(r=>tail.has(r.anchor));
-    await generate(user,{previous:chapter,correctionNote:fix.note,carry});
+    await generate(user,{previous:chapter,oocFix:fix.turns,carry});
   }
 
   async function regenerate(n, extraDirector = '') {
@@ -816,7 +882,7 @@ export async function render(root, { id }) {
     if (!u) return;
     const later = laterChapters(n);
     const carry = plotState(story,pathTo(n.id)).filter(r=>r.anchor === n.id);
-    await generate(u, { previous:n, extraDirector, carry, correctionNote:n.correctionNote || '' }); // 新版本，旧版本保留，可左右切换
+    await generate(u, { previous:n, extraDirector, carry, oocFix:correctionTurns(n) }); // 新版本，旧版本保留，可左右切换
     if (later > 0) toast(`原来后面的 ${later} 章留在旧版本那条分支里`);
   }
   async function retry(n) {
@@ -1415,7 +1481,7 @@ export async function render(root, { id }) {
     if (st.streaming) st.streaming.ctrl.abort('leave');
   };
   destroy.hasHiddenDraft = () => !!drafts[st.ooc?'play':'ooc'].trim();
-  destroy.busy = () => jobs > 0;
+  destroy.busy = () => jobs > 0 || st.sending;
   destroy.onIdle = (fn) => { idleCbs.add(fn); return () => idleCbs.delete(fn); };
   // 从后台切回来：连接、模块可能在设置里改过，重新拿一下；别处改过的章节重新画
   destroy.show = async () => {

@@ -211,12 +211,13 @@ export function inputBudgetChars(conn) {
   return Number.isFinite(n) && n >= 6000 && n <= 120000 ? Math.floor(n) : 30000;
 }
 
-export function buildContext(story, path, { phone = '', correctionNote = '', plotNode = null, budgetChars = 60000, keepRawLast = 2, modules = [], extra = '', globalMemo = '', continuationMessages = [], showThought = false } = {}) {
+export function buildContext(story, path, { phone = '', correctionNote = '', correctionQuery = '', plotNode = null, budgetChars = 60000, keepRawLast = 2, modules = [], extra = '', globalMemo = '', continuationMessages = [], showThought = false } = {}) {
   const lean = story.memoryMode !== 'full';
   const cp = latestCheckpoint(path);
   const marks=milestonesOn(plotNode?.milestones?.length?[...path,{id:plotNode.id,milestones:plotNode.milestones}]:path);
   story={...story,cards:namedCards(branchCards(story,path),marks,cp?.mem.cards)};
-  let { sentCards, present, sentModules } = selectExtras(story, path, modules, extra);
+  const lookup = [correctionQuery,extra].filter(Boolean).join(' ');
+  let { sentCards, present, sentModules } = selectExtras(story, path, modules, lookup);
   const names=story.cards.map(c=>c.name);
   const records=cp?.mem.records||[];
   const history=applyResolutions(records,[...marks,...(Array.isArray(phone)?phone:[])],names);
@@ -225,9 +226,9 @@ export function buildContext(story, path, { phone = '', correctionNote = '', plo
   if(cp&&Array.isArray(cp.mem.records))cp.mem={...cp.mem,records:applyResolutions(records,cp.mem.records,names)};
   const compact = !!cp && Array.isArray(cp.mem.records) && story.memoryMode !== 'full';
   const recentN = Math.max(2, Math.min(lean ? 6 : 4, Number(story.recentChapters) || 3));
-  const continuity = story.memoryMode !== 'full' ? continuityPlan(story, path, cp, splitNames, { recentN, extra }) : null;
+  const continuity = story.memoryMode !== 'full' ? continuityPlan(story, path, cp, splitNames, { recentN, extra:lookup }) : null;
   const user = path.findLast(n=>n.role === 'user');
-  const director = [user?.director,extra].filter(Boolean).join(' ');
+  const director = [user?.director,lookup].filter(Boolean).join(' ');
   const recentBodies = lean ? continuity.chapters.slice(-recentN).map(continuity.body) : [];
   if (lean) {
     present = (story.cards || []).filter(c=>continuity.presentNames.includes(c.name));

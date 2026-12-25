@@ -1,7 +1,7 @@
 // 聊天记忆使用当前会话的可见消息，原始消息不改动。每批模型回复（含多个气泡）只算一轮。
 import {db} from './db.js';
 import {uid} from './util.js';
-import {thread,visibleEvents,owner,relationship,people} from './phone.js';
+import {thread,visibleEvents,owner,relationship,people,inPhoneBranch} from './phone.js';
 import {pageRequest} from './memory-request.js';
 import {normalizeUsage,computeCost,recordUsage} from './cost.js';
 
@@ -23,7 +23,7 @@ export function noteState(s,req,rows=thread(s,req.room,req.app)){
   const valid=new Map();
   let last;
   for(const note of s.book.chatNotes||[]){
-    if(note.key!==key||!s.anchors.has(note.anchor)||note.parent&&!valid.has(note.parent))continue;
+    if(note.key!==key||!inPhoneBranch(s.anchors,note)||note.parent&&!valid.has(note.parent))continue;
     if(!note.ids?.length||ends[note.round-1]!==note.start+note.ids.length||
        !note.ids.every((id,i)=>rows[note.start+i]?.id===id))continue;
     valid.set(note.id,note);
